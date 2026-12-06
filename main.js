@@ -1,0 +1,422 @@
+'use strict';
+
+/**
+ * Agents Anywhere Remote for PI-Desktop — Agent Server 2.2.0 protocol.
+ *
+ * Handshake: POST /api/v2/connector/auth (Authorization: Connector <id>:<token>)
+ *            -> accessToken
+ *            -> wss://<host>/api/v2/connector/ws (Authorization: Bearer <token>)
+ * Frames:    request  {id, type:"request", method, params}
+ *            response {id, type:"response", ok, result|error}
+ *            notify   {type:"notification", method, params}
+ */
+
+const { requestJson, WsClient } = require('./ws-client.js');
+
+const DEFAULT_CONFIG = {
+  serverUrl: 'https://web.agents-anywhere.com',
+  connectorId: '',
+  connectorToken: '',
+  deviceName: 'My-Pi-Desktop',
+};
+
+let config = { ...DEFAULT_CONFIG };
+let connector = null;
+const logHistory = [];
+
+function log(msg) {
+  const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  console.log('[AgentsAnywhereV2] ' + msg);
+  logHistory.unshift(line);
+  if (logHistory.length > 60) logHistory.pop();
+}
+
+function baseUrl() {
+  return (config.serverUrl || DEFAULT_CONFIG.serverUrl).replace(/\/+$/, '');
+}
+
+function wsUrl() {
+  return baseUrl().replace(/^http/, 'ws') + '/api/v2/connector/ws';
+}
+
+async function desktopInvoke(operation, args) {
+  try {
+    if (typeof pi.desktop?.invoke === 'function') {
+      return await pi.desktop.invoke({ operation, args: args || [{}] });
+    }
+  } catch (e) {
+    log('desktop.invoke 失败: ' + (e?.message || e));
+  }
+  return null;
+}
+
+function runtimeDescriptor() {
+  return {
+    runtimeType: 'dsh',
+    displayName: 'PI Desktop',
+    description: 'PI-Desktop sessions bridged over the Agents Anywhere connector',
+    available: true,
+    reason: null,
+    recommended: true,
+    recommendationRank: 1,
+    implementationType: 'bridge',
+    configSchema: null,
+    capabilities: { startTurn: true, steerTurn: true, interruptTurn: true },
+    metadata: {},
+    modelConnection: null,
+    instancePolicy: 'single',
+    maxInstances: 1,
+  };
+}
+
+class Connector {
+  constructor() {
+    this.ws = null;
+    this.accessToken = '';
+    this.connected = false;
+    this.heartbeat = null;
+    this.reconnectTimer = null;
+    this.stopped = false;
+    this.revision = 0;
+  }
+
+  async start() {
+    this.stopped = false;
+    if (!config.connectorId || !config.connectorToken) {
+      log('等待配置：未提供 Connector ID 或 Token');
+      return;
+    }
+    try {
+      log('正在认证: ' + baseUrl() + '/api/v2/connector/auth');
+      const auth = await requestJson(baseUrl() + '/api/v2/connector/auth', {
+        method: 'POST',
+        headers: { Authorization: `Connector ${config.connectorId}:${config.connectorToken}` },
+        timeoutMs: 15000,
+      });
+      if (auth.status === 401) {
+        throw new Error('凭据无效 (401)：请在手机端重新生成 Connector');
+      }
+      if (auth.status !== 200 || !auth.data || !auth.data.accessToken) {
+        throw new Error('认证失败 HTTP ' + auth.status);
+      }
+      this.accessToken = auth.data.accessToken;
+      log('认证成功，正在建立 WebSocket 隧道');
+
+      this.ws = new WsClient({
+        url: wsUrl(),
+        headers: {
+          Authorization: `Bearer ${this.accessToken}`,
+          'X-Device-OS': 'windows',
+        },
+        onOpen: () => {
+          this.connected = true;
+          log('WebSocket 已连接，设备在线');
+          this.publishStatus();
+        },
+        onMessage: (msg) => { this.onMessage(msg); },
+        onError: (e) => log('WebSocket 异常: ' + e.message),
+        onClose: () => {
+          this.connected = false;
+          log('WebSocket 已关闭');
+          this.scheduleReconnect();
+        },
+      });
+      await this.ws.connect();
+      this.startHeartbeat();
+    } catch (e) {
+      log('连接失败: ' + (e?.message || e));
+      this.scheduleReconnect();
+    }
+  }
+
+  startHeartbeat() {
+    clearInterval(this.heartbeat);
+    this.heartbeat = setInterval(() => {
+      if (this.connected) this.notify('connector.heartbeat', {});
+    }, 20000);
+  }
+
+  publishStatus() {
+    this.notify('protocol.capabilitiesUpdated', {
+      revision: ++this.revision,
+      capabilities: [
+        { capabilityId: 'session.send_message', scope: 'runtime', runtime: 'dsh', supported: true, available: true, allowed: true },
+        { capabilityId: 'session.interrupt', scope: 'runtime', runtime: 'dsh', supported: true, available: true, allowed: true },
+      ],
+    });
+    this.notify('runtime.statusChanged', {
+      runtime: 'dsh', runtimeId: 'pi-desktop', status: 'running',
+    });
+  }
+
+  notify(method, params) {
+    if (!this.connected || !this.ws) return;
+    try {
+      this.ws.send({ type: 'notification', method, params: params || {} });
+    } catch (e) {
+      log('发送通知失败: ' + (e?.message || e));
+    }
+  }
+
+  respond(id, ok, result, error) {
+    if (!this.ws) return;
+    const payload = { id, type: 'response', ok: !!ok };
+    if (ok) payload.result = result || {};
+    else payload.error = error || { code: 'error', message: 'connector request failed' };
+    try {
+      this.ws.send(payload);
+    } catch (e) {
+      log('发送响应失败: ' + (e?.message || e));
+    }
+  }
+
+  async onMessage(msg) {
+    if (!msg || msg.type !== 'request' || typeof msg.method !== 'string') return;
+    const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+    try {
+      const result = await this.dispatch(msg.method, params);
+      this.respond(msg.id, true, result);
+    } catch (e) {
+      this.respond(msg.id, false, null, {
+        code: 'runtime_invalid_request',
+        message: e?.message || 'connector request failed',
+      });
+    }
+  }
+
+  async dispatch(method, params) {
+    switch (method) {
+      case 'runtime.discover':
+        return { runtimeTypes: [runtimeDescriptor()], features: [] };
+
+      case 'connector.deviceSettings.apply':
+        return { ok: true, settings: params.settings || {} };
+
+      case 'session.discover':
+        return this.discoverSessions(params);
+
+      case 'session.create':
+        return this.createSession(params);
+
+      case 'session.send_message':
+      case 'session.steer':
+        return this.sendMessage(params);
+
+      case 'session.interrupt':
+        return this.interrupt(params);
+
+      case 'session.sync':
+        return {
+          accepted: true, background: false, items: 0, complete: true,
+          sessionId: params.sessionId || null,
+          externalSessionId: params.externalSessionId || null,
+        };
+
+      case 'session.state':
+        return { state: null };
+
+      case 'session.capabilities':
+      case 'runtime.capabilities':
+        return { capabilitySet: { runtime: 'dsh', capabilities: [] } };
+
+      case 'session.notices':
+        return { notices: [] };
+
+      case 'runtime.commands':
+      case 'session.commands':
+        return { commands: [] };
+
+      case 'runtime.configSchema':
+        return { configSchema: null };
+
+      case 'runtime.config':
+        return { runtimeId: params.runtimeId || 'pi-desktop', running: true, config: null };
+
+      case 'runtime.start':
+        return { runtimeId: 'pi-desktop', status: 'running' };
+
+      case 'runtime.stop':
+        return { runtimeId: params.runtimeId || 'pi-desktop', status: 'stopped' };
+
+      case 'runtime.modelCatalog':
+      case 'runtime.permissionCatalog':
+        return { catalog: null };
+
+      case 'session.configuration.get':
+      case 'session.configuration.update':
+      case 'session.goal.get':
+      case 'session.planning.get':
+      case 'session.tree':
+      case 'session.position.select':
+      case 'session.close':
+      case 'session.recover':
+      case 'session.selections.update':
+      case 'session.command.execute':
+      case 'session.agent.operate':
+        return {};
+
+      default:
+        return { ok: false, code: 'METHOD_NOT_FOUND', message: `Method '${method}' is not implemented` };
+    }
+  }
+
+  async discoverSessions(params) {
+    const list = await desktopInvoke('session/collaboration/list');
+    const arr = Array.isArray(list)
+      ? list
+      : (Array.isArray(list?.sessions) ? list.sessions : []);
+    const limit = typeof params.limit === 'number' ? params.limit : 100;
+    const sessions = arr.slice(0, limit).map((s) => {
+      const id = String(s.sessionId || s.id || s.session_id || '');
+      return {
+        sessionId: id,
+        externalSessionId: id,
+        runtime: 'dsh',
+        runtimeId: 'pi-desktop',
+        title: String(s.title || s.name || id || 'Session'),
+        cwd: '',
+        orderingTime: s.updatedAt || s.createdAt || new Date().toISOString(),
+        metadata: {},
+      };
+    }).filter((s) => s.sessionId);
+    this.ingestSessions(sessions);
+    return { sessions, nextCursor: null };
+  }
+
+  async ingestSessions(sessions) {
+    if (!sessions.length || !this.accessToken) return;
+    try {
+      await requestJson(baseUrl() + '/api/v2/connector/ingest', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.accessToken}` },
+        body: {
+          notifications: sessions.map((s) => ({ method: 'session.meta.upsert', params: s })),
+        },
+        timeoutMs: 15000,
+      });
+    } catch (e) {
+      log('会话同步失败: ' + (e?.message || e));
+    }
+  }
+
+  async createSession(params) {
+    const r = await desktopInvoke('session/collaboration/spawn', [{
+      title: params.title || '远程移动会话',
+      task: params.task || params.content || '通过 Agents Anywhere 移动端初始化任务',
+      notifyOnCompletion: true,
+    }]);
+    const id = String(r?.sessionId || r?.id || '');
+    log('远程创建会话: ' + id);
+    return { sessionId: id, externalSessionId: id, runtime: 'dsh' };
+  }
+
+  async sendMessage(params) {
+    const id = params.externalSessionId || params.sessionId;
+    const content = params.content || params.text || '';
+    await desktopInvoke('session/collaboration/send', [{
+      sessionId: id, content, kind: 'message', notifyOnCompletion: true,
+    }]);
+    log('远程发送消息到会话 ' + id);
+    return { ok: true };
+  }
+
+  async interrupt(params) {
+    const id = params.externalSessionId || params.sessionId || params.session_id;
+    await desktopInvoke('session/collaboration/cancel', [{ sessionId: id }]);
+    log('远程中止会话 ' + id);
+    return { ok: true };
+  }
+
+  scheduleReconnect() {
+    if (this.stopped || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.start();
+    }, 5000);
+  }
+
+  stop() {
+    this.stopped = true;
+    this.connected = false;
+    clearInterval(this.heartbeat);
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+  }
+}
+
+function getStatus() {
+  return {
+    connected: !!(connector && connector.connected),
+    serverUrl: config.serverUrl,
+    connectorId: config.connectorId,
+    deviceName: config.deviceName,
+    protocol: 'Agent Server 2.2.0',
+    logs: logHistory.slice(),
+  };
+}
+
+async function restart() {
+  if (connector) connector.stop();
+  connector = new Connector();
+  await connector.start();
+}
+
+async function onLoad() {
+  try {
+    const stored = await pi.plugin.getSettings();
+    if (stored && typeof stored === 'object') {
+      config = { ...DEFAULT_CONFIG, ...stored };
+    }
+  } catch (e) {
+    log('读取设置失败，使用默认值');
+  }
+  try {
+    if (typeof pi.commands?.register === 'function') {
+      await pi.commands.register({
+        id: 'anywhere-v2.open',
+        title: '远程助手 v2：打开面板',
+        keywords: ['anywhere', 'remote', '远程'],
+        category: 'Remote',
+        run: async () => { await pi.ui.openPanel(); },
+      });
+    }
+  } catch (e) {
+    log('注册命令失败: ' + (e?.message || e));
+  }
+  log('插件就绪 (Agent Server 2.2.0)');
+  restart().catch((e) => log('启动失败: ' + (e?.message || e)));
+}
+
+async function onPanelInvoke(channel, payload) {
+  if (channel === 'anywhere.getStatus') return getStatus();
+
+  if (channel === 'anywhere.saveConfig') {
+    const next = payload && typeof payload === 'object' ? payload : {};
+    config = { ...DEFAULT_CONFIG, ...next };
+    await pi.plugin.setSettings(config);
+    await restart();
+    return { success: true };
+  }
+
+  if (channel === 'anywhere.disconnect') {
+    if (connector) connector.stop();
+    return { success: true };
+  }
+
+  throw new Error('unsupported panel channel: ' + channel);
+}
+
+async function onUnload() {
+  if (connector) connector.stop();
+  try {
+    if (typeof pi.commands?.unregister === 'function') {
+      await pi.commands.unregister('anywhere-v2.open');
+    }
+  } catch {}
+}
+
+module.exports = { onLoad, onUnload, onPanelInvoke };
