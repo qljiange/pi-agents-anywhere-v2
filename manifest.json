@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "id": "local.agents-anywhere-v2",
+  "name": "Agents Anywhere 远程助手 (2.2 协议)",
+  "version": "2.0.0",
+  "description": "使用 Agents Anywhere Agent Server 2.2.0 协议连接手机端，支持查看会话、创建会话、发送指令与中止任务。因原插件 pi.agents-anywhere 1.0.3 长期不更新、旧端点返回 403 且启动崩溃，本插件为新增的独立实现。",
+  "i18n": {
+    "en": {
+      "name": "Agents Anywhere Remote (v2)",
+      "description": "Connects PI-Desktop to the Agents Anywhere Agent Server 2.2.0 protocol for remote session viewing, creation, messaging and interruption. This is a new independent plugin because the original pi.agents-anywhere 1.0.3 is no longer maintained, its retired endpoint returns 403 and it crashes on load.",
+      "safetyNotes": "Connector credentials stay in local plugin settings. Network traffic goes only to the configured Agents Anywhere server over HTTPS/WSS. Remote actions reuse local session permissions and never bypass host boundaries."
+    },
+    "zh-CN": {
+      "name": "Agents Anywhere 远程助手 (2.2 协议)",
+      "description": "使用 Agents Anywhere Agent Server 2.2.0 协议连接手机端，支持查看会话、创建会话、发送指令与中止任务。因原插件 pi.agents-anywhere 1.0.3 长期不更新、旧端点返回 403 且启动崩溃，本插件为新增的独立实现。",
+      "safetyNotes": "连接凭据仅保存在本机插件设置；网络通信仅指向用户配置的 Agents Anywhere 服务端（HTTPS/WSS）；远程指令复用本地会话权限，不绕过宿主边界。"
+    }
+  },
+  "author": "Local",
+  "license": "MIT",
+  "main": "main.js",
+  "ui": {
+    "panel": "views/panel.html",
+    "width": 560,
+    "height": 700,
+    "title": {
+      "en": "Agents Anywhere v2",
+      "zh-CN": "远程助手 v2"
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "id": "anywhere-v2.open",
+        "title": "远程助手 v2：打开面板",
+        "keywords": [
+          "anywhere",
+          "remote",
+          "远程"
+        ],
+        "category": "Remote"
+      }
+    ],
+    "views": [
+      {
+        "id": "anywhere-v2",
+        "title": {
+          "en": "Remote Assistant",
+          "zh-CN": "远程助手"
+        },
+        "icon": "link",
+        "entry": "views/panel.html",
+        "order": 25
+      }
+    ]
+  },
+  "permissions": [
+    "ui.view",
+    "ui.panel",
+    "desktop.control"
+  ],
+  "net": {
+    "domains": [
+      "web.agents-anywhere.com",
+      "api.agents-anywhere.com"
+    ]
+  },
+  "engines": {
+    "piDesktop": ">=0.2.0"
+  },
+  "categories": [
+    "Remote"
+  ],
+  "changelog": "2.0.0: 新增独立插件，替代长期不更新的原插件 pi.agents-anywhere 1.0.3。原插件仍请求已停用的 /connector/v2/rpc 端点，服务端返回 403；默认域名 api.agents-anywhere.com 无 DNS 记录；调用不存在的 pi.storage 与 pi.bus API 导致启动崩溃。本版改用 POST /api/v2/connector/auth 获取 accessToken，再以 Bearer 令牌连接 /api/v2/connector/ws，实现 JSON-RPC 请求与响应、心跳、运行时发现与会话桥接，面板跟随明暗主题。",
+  "safetyNotes": "连接凭据仅保存在本机插件设置；网络通信仅指向用户配置的 Agents Anywhere 服务端（HTTPS/WSS）；远程指令复用本地会话权限，不绕过宿主边界。",
+  "activationEvents": [
+    "onStartup"
+  ]
+}
