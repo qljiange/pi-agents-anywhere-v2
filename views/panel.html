@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Agents Anywhere v2</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--pi-bg, #ffffff);
+    --fg: var(--pi-fg, #1c1c1e);
+    --card: var(--pi-card-bg, #f6f6f8);
+    --line: var(--pi-border, #d9d9de);
+    --muted: var(--pi-muted-fg, #6b6b70);
+    --field: color-mix(in oklab, var(--bg) 94%, var(--fg));
+    --log: color-mix(in oklab, var(--bg) 96%, var(--fg));
+    --ghost: color-mix(in oklab, var(--card) 82%, var(--fg));
+    --focus: color-mix(in oklab, #3b6fe0 70%, var(--fg));
+    --ok-bg: color-mix(in oklab, #16a34a 18%, var(--bg));
+    --ok-fg: color-mix(in oklab, #16a34a 72%, var(--fg));
+    --err-bg: color-mix(in oklab, #dc2626 14%, var(--bg));
+    --err-fg: color-mix(in oklab, #dc2626 68%, var(--fg));
+    --btn: #3b6fe0;
+    --btn-fg: #ffffff;
+  }
+  :root[data-base="dark"] {
+    color-scheme: dark;
+    --bg: var(--pi-bg, #16181d);
+    --fg: var(--pi-fg, #e6e6e6);
+    --card: var(--pi-card-bg, #1e2128);
+    --line: var(--pi-border, #343a46);
+    --muted: var(--pi-muted-fg, #9aa0aa);
+  }
+  :root[data-base="light"] { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: calc(var(--pi-plugin-titlebar-height, 0px) + 14px) 16px 20px;
+    font-family: var(--pi-font-family, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif);
+    font-size: 13px;
+    color: var(--fg);
+    background: var(--bg);
+  }
+  h1 { font-size: 15px; margin: 0 0 4px; font-weight: 600; }
+  .sub { font-size: 11px; color: var(--muted); margin-bottom: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .badge { padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .online { background: var(--ok-bg); color: var(--ok-fg); }
+  .offline { background: var(--err-bg); color: var(--err-fg); }
+  label { display: block; font-size: 11px; color: var(--muted); margin: 10px 0 4px; }
+  input, textarea {
+    width: 100%; background: var(--field); color: var(--fg);
+    border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px;
+    font-size: 12px; font-family: inherit;
+  }
+  textarea { min-height: 62px; resize: vertical; }
+  input:focus, textarea:focus { outline: none; border-color: var(--focus); }
+  button {
+    background: var(--btn); color: var(--btn-fg); border: 0; border-radius: 6px;
+    padding: 8px 14px; font-size: 12px; cursor: pointer; margin-top: 10px;
+  }
+  button.ghost { background: var(--ghost); color: var(--fg); margin-left: 8px; }
+  button:hover { filter: brightness(1.12); }
+  .tip { font-size: 11px; color: var(--muted); line-height: 1.6; margin-top: 10px; }
+  .log-box {
+    background: var(--log); color: var(--fg); border: 1px solid var(--line); border-radius: 6px;
+    padding: 10px; font-family: Consolas, monospace; font-size: 11px;
+    white-space: pre-wrap; word-break: break-all; max-height: 220px;
+    overflow-y: auto; line-height: 1.5;
+  }
+</style>
+</head>
+<body>
+  <h1>Agents Anywhere 远程助手</h1>
+  <div class="sub">Agent Server 2.2.0 协议 · /api/v2/connector/ws</div>
+
+  <div class="card">
+    <div class="row">
+      <strong>连接状态</strong>
+      <span id="statusBadge" class="badge offline">离线</span>
+      <span id="statusText" style="font-size:11px;opacity:.7"></span>
+    </div>
+    <div class="tip" id="statusMeta"></div>
+    <button id="disconnectBtn" class="ghost" type="button">断开连接</button>
+  </div>
+
+  <div class="card">
+    <strong>一键导入手机端命令</strong>
+    <label for="rawCliCommand">粘贴「使用命令行连接」生成的整行命令</label>
+    <textarea id="rawCliCommand" placeholder="uvx anywhere-cli start --server-url https://web.agents-anywhere.com --connector-id conn_xxx --connector-token cxt_xxx"></textarea>
+    <button id="parseAndConnectBtn" type="button">识别并建立连接</button>
+    <div class="tip">命令中的 <code>--server-url</code>、<code>--connector-id</code>、<code>--connector-token</code> 会自动填入下方表单。</div>
+  </div>
+
+  <div class="card">
+    <strong>手动配置</strong>
+    <label for="serverUrl">服务端地址</label>
+    <input id="serverUrl" value="https://web.agents-anywhere.com" />
+    <label for="connectorId">Connector ID</label>
+    <input id="connectorId" placeholder="conn_xxxxxx" />
+    <label for="connectorToken">Connector Token</label>
+    <input id="connectorToken" type="password" placeholder="cxt_xxxxxx" />
+    <label for="deviceName">设备名称</label>
+    <input id="deviceName" value="My-Pi-Desktop" />
+    <button id="saveBtn" type="button">保存并立即连接</button>
+  </div>
+
+  <div class="card">
+    <strong>运行日志</strong>
+    <div id="logContainer" class="log-box" style="margin-top:8px">[等待连接...]</div>
+  </div>
+
+<script>
+  function parseCliCommand(raw) {
+    const text = raw.trim();
+    const out = {
+      serverUrl: 'https://web.agents-anywhere.com',
+      connectorId: '',
+      connectorToken: '',
+      deviceName: document.getElementById('deviceName').value.trim() || 'My-Pi-Desktop'
+    };
+    try {
+      const obj = JSON.parse(text);
+      out.serverUrl = obj.server || obj.serverUrl || out.serverUrl;
+      out.connectorId = obj.id || obj.connectorId || out.connectorId;
+      out.connectorToken = obj.token || obj.connectorToken || out.connectorToken;
+      out.deviceName = obj.deviceName || out.deviceName;
+    } catch (_) {}
+    const server = text.match(/--server(?:-url)?[=\s]+(['"]?)([^\s"']+)\1/i);
+    const id = text.match(/--connector-id[=\s]+(['"]?)([a-zA-Z0-9_-]+)\1/i);
+    const token = text.match(/--connector-token[=\s]+(['"]?)([a-zA-Z0-9_-]+)\1/i);
+    if (server && server[2]) out.serverUrl = server[2];
+    if (id && id[2]) out.connectorId = id[2];
+    if (token && token[2]) out.connectorToken = token[2];
+    return out;
+  }
+
+  function fill(cfg) {
+    document.getElementById('serverUrl').value = cfg.serverUrl || '';
+    document.getElementById('connectorId').value = cfg.connectorId || '';
+    document.getElementById('connectorToken').value = cfg.connectorToken || '';
+    document.getElementById('deviceName').value = cfg.deviceName || '';
+  }
+
+  function currentConfig() {
+    return {
+      serverUrl: document.getElementById('serverUrl').value.trim(),
+      connectorId: document.getElementById('connectorId').value.trim(),
+      connectorToken: document.getElementById('connectorToken').value.trim(),
+      deviceName: document.getElementById('deviceName').value.trim()
+    };
+  }
+
+  document.getElementById('parseAndConnectBtn').addEventListener('click', async () => {
+    const raw = document.getElementById('rawCliCommand').value;
+    if (!raw.trim()) { alert('请先粘贴手机端复制的命令。'); return; }
+    const cfg = parseCliCommand(raw);
+    if (!cfg.connectorId || !cfg.connectorToken) {
+      alert('未能识别 Connector ID 或 Token，请确认复制的是完整命令。'); return;
+    }
+    fill(cfg);
+    await window.pluginBridge.invoke('anywhere.saveConfig', cfg);
+    setTimeout(updateStatus, 800);
+  });
+
+  document.getElementById('saveBtn').addEventListener('click', async () => {
+    await window.pluginBridge.invoke('anywhere.saveConfig', currentConfig());
+    setTimeout(updateStatus, 800);
+  });
+
+  document.getElementById('disconnectBtn').addEventListener('click', async () => {
+    await window.pluginBridge.invoke('anywhere.disconnect', {});
+    setTimeout(updateStatus, 300);
+  });
+
+  async function updateStatus() {
+    try {
+      const res = await window.pluginBridge.invoke('anywhere.getStatus', {});
+      if (!res) return;
+      const on = Boolean(res.connected);
+      document.getElementById('statusBadge').className = 'badge ' + (on ? 'online' : 'offline');
+      document.getElementById('statusBadge').innerText = on ? '在线' : '离线';
+      document.getElementById('statusText').innerText = res.protocol || '';
+      document.getElementById('statusMeta').innerText =
+        (res.connectorId ? '设备 ' + res.connectorId : '未配置设备') + ' · ' + (res.serverUrl || '');
+      if (!document.getElementById('serverUrl').matches(':focus') && res.serverUrl) {
+        document.getElementById('serverUrl').value = res.serverUrl;
+      }
+      if (!document.getElementById('connectorId').matches(':focus') && res.connectorId) {
+        document.getElementById('connectorId').value = res.connectorId;
+      }
+      if (!document.getElementById('deviceName').matches(':focus') && res.deviceName) {
+        document.getElementById('deviceName').value = res.deviceName;
+      }
+      if (Array.isArray(res.logs) && res.logs.length) {
+        document.getElementById('logContainer').innerText = res.logs.join('\n');
+      }
+    } catch (e) {
+      document.getElementById('logContainer').innerText = '状态读取失败: ' + e.message;
+    }
+  }
+
+  setInterval(updateStatus, 4000);
+  updateStatus();
+
+  function applyAppearance(appearance) {
+    const base = appearance && appearance.base;
+    document.documentElement.dataset.base =
+      base === 'light' || base === 'dark'
+        ? base
+        : (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  }
+  applyAppearance(null);
+  try {
+    window.pluginBridge?.on?.('appearance:changed', applyAppearance);
+    const pending = window.pluginBridge?.invoke?.('app.getAppearance');
+    if (pending && typeof pending.then === 'function') {
+      pending.then(applyAppearance).catch(() => applyAppearance(null));
+    }
+  } catch (_) {}
+</script>
+</body>
+</html>
