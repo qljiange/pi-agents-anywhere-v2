@@ -415,7 +415,15 @@ class Connector {
   async modelCatalogCached() {
     const now = Date.now();
     if (this.modelCache && now - this.modelCacheAt < 60000) return modelCatalog(this.modelCache);
-    const raw = await desktopInvoke('models.list', []);
+    let raw = null;
+    try {
+      if (typeof pi !== 'undefined' && pi.models && typeof pi.models.list === 'function') {
+        raw = await pi.models.list();
+      }
+    } catch (e) {
+      log('读取模型失败: ' + (e?.message || e));
+    }
+    if (!raw) raw = await desktopInvoke('models.list', []);
     const models = normalizeModels(raw);
     this.modelCache = models;
     this.modelCacheAt = now;
