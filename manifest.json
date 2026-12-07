@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "local.agents-anywhere-v2",
   "name": "Agents Anywhere 远程助手 (2.2 协议)",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "使用 Agents Anywhere Agent Server 2.2.0 协议连接手机端，支持查看会话、创建会话、发送指令与中止任务。因原插件 pi.agents-anywhere 1.0.3 长期不更新、旧端点返回 403 且启动崩溃，本插件为新增的独立实现。",
   "i18n": {
     "en": {
@@ -71,7 +71,7 @@
   "categories": [
     "Remote"
   ],
-  "changelog": "2.0.1: 修复设备页永远显示「还没有配置 Runtime」的问题。runtime.discover 现在上报非空 configSchema（revision 1，空 object schema），网页端不再过滤该 Runtime 类型；runtime.configSchema 返回同一 schema；runtime.config 回显配置；runtime.start/stop 补充 runtime、instanceId、configDigest 字段。2.0.0: 新增独立插件，替代长期不更新的原插件 pi.agents-anywhere 1.0.3。原插件仍请求已停用的 /connector/v2/rpc 端点，服务端返回 403；默认域名 api.agents-anywhere.com 无 DNS 记录；调用不存在的 pi.storage 与 pi.bus API 导致启动崩溃。本版改用 POST /api/v2/connector/auth 获取 accessToken，再以 Bearer 令牌连接 /api/v2/connector/ws，实现 JSON-RPC 请求与响应、心跳、运行时发现与会话桥接，面板跟随明暗主题。",
+  "changelog": "2.0.2: 修复 ProtocolCapabilitySet 缺少 revision 导致的校验错误（runtime.capabilities / session.capabilities）。runtime.modelCatalog 现在返回一条主机默认模型，不再返回 null，手机端可以识别模型。新增 fs.readDir / fs.readText，支持在手机端浏览目录并选择项目路径。2.0.1: 修复设备页永远显示「还没有配置 Runtime」的问题。runtime.discover 现在上报非空 configSchema（revision 1，空 object schema），网页端不再过滤该 Runtime 类型；runtime.configSchema 返回同一 schema；runtime.config 回显配置；runtime.start/stop 补充 runtime、instanceId、configDigest 字段。2.0.0: 新增独立插件，替代长期不更新的原插件 pi.agents-anywhere 1.0.3。",
   "safetyNotes": "连接凭据仅保存在本机插件设置；网络通信仅指向用户配置的 Agents Anywhere 服务端（HTTPS/WSS）；远程指令复用本地会话权限，不绕过宿主边界。",
   "activationEvents": [
     "onStartup"

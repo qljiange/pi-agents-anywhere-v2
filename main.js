@@ -70,6 +70,29 @@ function runtimeConfigSchema() {
   };
 }
 
+/**
+ * Model catalog for `runtime.modelCatalog`.
+ * PI-Desktop owns the real model choice, so the plugin exposes one
+ * host-default entry instead of inventing a provider list.
+ */
+function modelCatalog() {
+  return {
+    runtime: 'dsh',
+    revision: 1,
+    models: [
+      {
+        id: 'pi-desktop-default',
+        title: 'PI-Desktop default model',
+        selectionId: 'default',
+        description: 'PI-Desktop decides the real model for each turn.',
+        enabled: true,
+        default: true,
+        metadata: {},
+      },
+    ],
+  };
+}
+
 function runtimeDescriptor() {
   return {
     runtimeType: 'dsh',
@@ -237,7 +260,7 @@ class Connector {
 
       case 'session.capabilities':
       case 'runtime.capabilities':
-        return { capabilitySet: { runtime: 'dsh', capabilities: [] } };
+        return { capabilitySet: { runtime: 'dsh', revision: 1, capabilities: [] } };
 
       case 'session.notices':
         return { notices: [] };
@@ -270,8 +293,16 @@ class Connector {
         return { runtime: 'dsh', runtimeId: params.runtimeId || 'pi-desktop', status: 'stopped' };
 
       case 'runtime.modelCatalog':
+        return { catalog: modelCatalog() };
+
       case 'runtime.permissionCatalog':
-        return { catalog: null };
+        return { catalog: { runtime: 'dsh', revision: 1, permissions: [] } };
+
+      case 'fs.readDir':
+        return this.readDir(params);
+
+      case 'fs.readText':
+        return { path: String(params.path || ''), text: '', truncated: false };
 
       case 'session.configuration.get':
       case 'session.configuration.update':
@@ -356,6 +387,37 @@ class Connector {
     await desktopInvoke('session/collaboration/cancel', [{ sessionId: id }]);
     log('远程中止会话 ' + id);
     return { ok: true };
+  }
+
+  readDir(params) {
+    const fs = require('fs');
+    const path = require('path');
+    const raw = typeof params.path === 'string' ? params.path : '';
+    if (raw === '' && process.platform === 'win32') {
+      const drives = [];
+      for (let c = 67; c <= 90; c += 1) {
+        const root = String.fromCharCode(c) + ':\\';
+        try {
+          fs.accessSync(root);
+          drives.push({ name: root, path: root, type: 'directory', size: null });
+        } catch (e) {}
+      }
+      return { path: '', entries: drives, truncated: false, targetPath: '', targetType: 'directory' };
+    }
+    const target = raw === '' ? process.cwd() : path.resolve(raw);
+    const stat = fs.existsSync(target) ? fs.statSync(target) : null;
+    const targetType = stat ? (stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : 'other') : 'missing';
+    const dir = stat && stat.isDirectory() ? target : path.dirname(target);
+    const entries = [];
+    for (const name of fs.readdirSync(dir).sort()) {
+      const child = path.join(dir, name);
+      try {
+        const st = fs.statSync(child);
+        entries.push({ name, path: child, type: st.isDirectory() ? 'directory' : st.isFile() ? 'file' : 'other', size: st.isFile() ? st.size : null });
+      } catch (e) {}
+      if (entries.length >= 500) break;
+    }
+    return { path: dir, entries, truncated: entries.length >= 500, targetPath: target, targetType };
   }
 
   scheduleReconnect() {
