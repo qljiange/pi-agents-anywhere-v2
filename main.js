@@ -50,6 +50,26 @@ async function desktopInvoke(operation, args) {
   return null;
 }
 
+/**
+ * Runtime config schema advertised on `runtime.discover`.
+ * The device page hides every runtime type whose `schema` is null,
+ * so this object is required for the type to appear under "可添加".
+ */
+function runtimeConfigSchema() {
+  return {
+    revision: 1,
+    schema: {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    uiSchema: {},
+    defaults: {},
+    metadata: {},
+  };
+}
+
 function runtimeDescriptor() {
   return {
     runtimeType: 'dsh',
@@ -60,7 +80,7 @@ function runtimeDescriptor() {
     recommended: true,
     recommendationRank: 1,
     implementationType: 'bridge',
-    configSchema: null,
+    configSchema: runtimeConfigSchema(),
     capabilities: { startTurn: true, steerTurn: true, interruptTurn: true },
     metadata: {},
     modelConnection: null,
@@ -227,16 +247,27 @@ class Connector {
         return { commands: [] };
 
       case 'runtime.configSchema':
-        return { configSchema: null };
+        return { configSchema: runtimeConfigSchema() };
 
       case 'runtime.config':
-        return { runtimeId: params.runtimeId || 'pi-desktop', running: true, config: null };
+        return {
+          runtime: 'dsh',
+          runtimeId: params.runtimeId || 'pi-desktop',
+          running: true,
+          config: params.config && typeof params.config === 'object' ? params.config : {},
+        };
 
       case 'runtime.start':
-        return { runtimeId: 'pi-desktop', status: 'running' };
+        return {
+          runtime: 'dsh',
+          runtimeId: params.runtimeId || 'pi-desktop',
+          status: 'running',
+          instanceId: params.runtimeId || 'pi-desktop',
+          configDigest: 'pi-desktop-v2',
+        };
 
       case 'runtime.stop':
-        return { runtimeId: params.runtimeId || 'pi-desktop', status: 'stopped' };
+        return { runtime: 'dsh', runtimeId: params.runtimeId || 'pi-desktop', status: 'stopped' };
 
       case 'runtime.modelCatalog':
       case 'runtime.permissionCatalog':
