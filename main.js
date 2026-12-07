@@ -70,27 +70,48 @@ function runtimeConfigSchema() {
   };
 }
 
+const DEFAULT_MODEL = {
+  id: 'pi-desktop-default',
+  title: 'PI-Desktop default model',
+  selectionId: 'default',
+  description: 'PI-Desktop decides the real model for each turn.',
+  enabled: true,
+  default: true,
+  metadata: {},
+};
+
 /**
- * Model catalog for `runtime.modelCatalog`.
- * PI-Desktop owns the real model choice, so the plugin exposes one
- * host-default entry instead of inventing a provider list.
+ * Build the `runtime.modelCatalog` payload.
+ * Host models come from `pi.desktop.invoke({ operation: 'models.list' })`
+ * (permission: models.list). When the host returns nothing, keep one
+ * explicit default entry so the picker is never empty.
  */
-function modelCatalog() {
-  return {
-    runtime: 'dsh',
-    revision: 1,
-    models: [
-      {
-        id: 'pi-desktop-default',
-        title: 'PI-Desktop default model',
-        selectionId: 'default',
-        description: 'PI-Desktop decides the real model for each turn.',
-        enabled: true,
-        default: true,
-        metadata: {},
-      },
-    ],
-  };
+function modelCatalog(models) {
+  const list = Array.isArray(models) && models.length ? models : [DEFAULT_MODEL];
+  return { runtime: 'dsh', revision: 1, models: list };
+}
+
+function normalizeModels(raw) {
+  const arr = Array.isArray(raw) ? raw : (Array.isArray(raw?.models) ? raw.models : (Array.isArray(raw?.items) ? raw.items : []));
+  const out = [];
+  for (const m of arr) {
+    if (!m || typeof m !== 'object') continue;
+    const id = String(m.id || m.modelId || m.value || m.slug || '');
+    if (!id) continue;
+    const title = String(m.name || m.displayName || m.label || m.title || id);
+    out.push({
+      id,
+      title,
+      selectionId: String(m.selectionId || m.id || id),
+      description: m.description ? String(m.description) : null,
+      enabled: m.enabled !== false && m.disabled !== true,
+      default: m.default === true,
+      metadata: m.provider || m.providerId ? { provider: String(m.provider || m.providerId) } : {},
+    });
+    if (out.length >= 200) break;
+  }
+  if (out.length && !out.some((m) => m.default)) out[0].default = true;
+  return out;
 }
 
 function runtimeDescriptor() {
@@ -121,6 +142,8 @@ class Connector {
     this.reconnectTimer = null;
     this.stopped = false;
     this.revision = 0;
+    this.modelCache = null;
+    this.modelCacheAt = 0;
   }
 
   async start() {
@@ -293,7 +316,7 @@ class Connector {
         return { runtime: 'dsh', runtimeId: params.runtimeId || 'pi-desktop', status: 'stopped' };
 
       case 'runtime.modelCatalog':
-        return { catalog: modelCatalog() };
+        return { catalog: await this.modelCatalogCached() };
 
       case 'runtime.permissionCatalog':
         return { catalog: { runtime: 'dsh', revision: 1, permissions: [] } };
@@ -387,6 +410,16 @@ class Connector {
     await desktopInvoke('session/collaboration/cancel', [{ sessionId: id }]);
     log('远程中止会话 ' + id);
     return { ok: true };
+  }
+
+  async modelCatalogCached() {
+    const now = Date.now();
+    if (this.modelCache && now - this.modelCacheAt < 60000) return modelCatalog(this.modelCache);
+    const raw = await desktopInvoke('models.list', []);
+    const models = normalizeModels(raw);
+    this.modelCache = models;
+    this.modelCacheAt = now;
+    return modelCatalog(models);
   }
 
   readDir(params) {
