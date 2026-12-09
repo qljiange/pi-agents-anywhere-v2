@@ -488,6 +488,9 @@ class Connector {
     this.revision = 0;
     this.modelCache = null;
     this.modelCacheAt = 0;
+    // Server-issued runtime instance id (rti_...), captured from request
+    // params; ingest rejects any other non-type value.
+    this.runtimeInstanceId = '';
   }
 
   async start() {
@@ -577,6 +580,8 @@ class Connector {
   async onMessage(msg) {
     if (!msg || msg.type !== 'request' || typeof msg.method !== 'string') return;
     const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+    const rid = firstString(params.runtimeId);
+    if (rid && rid.startsWith('rti_')) this.runtimeInstanceId = rid;
     const keys = Object.keys(params);
     log('WS 请求: ' + msg.method + (keys.length ? ' (' + keys.join(', ') + ')' : ''));
     try {
@@ -739,7 +744,7 @@ class Connector {
         sessionId: id,
         externalSessionId: id,
         runtime: 'dsh',
-        runtimeId: 'pi-desktop',
+        runtimeId: this.runtimeInstanceId || 'dsh',
         title: String(s.title || s.name || id || 'Session'),
         cwd: String(s.projectPath || s.cwd || ''),
         orderingTime: s.updatedAt || s.lastMessageAt || s.createdAt || new Date().toISOString(),
@@ -788,7 +793,7 @@ class Connector {
     const base = {
       sessionId: serverSessionId,
       runtime: 'dsh',
-      runtimeId: 'pi-desktop',
+      runtimeId: this.runtimeInstanceId || 'dsh',
       externalSessionId: externalId,
     };
     const notifications = [];
@@ -908,7 +913,10 @@ class Connector {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.accessToken}` },
         body: {
-          notifications: sessions.map((s) => ({ method: 'session.meta.upsert', params: s })),
+          notifications: sessions.map((s) => ({
+            method: 'session.meta.upsert',
+            params: Object.assign({}, s, { runtimeId: this.runtimeInstanceId || 'dsh' }),
+          })),
         },
         timeoutMs: 15000,
       });
