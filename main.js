@@ -51,6 +51,14 @@ async function desktopInvoke(operation, args) {
   return null;
 }
 
+/** Like desktopInvoke but propagates errors so callers can react to them. */
+async function desktopCall(operation, args) {
+  if (typeof pi === 'undefined' || typeof pi.desktop?.invoke !== 'function') {
+    throw new Error('pi.desktop.invoke 不可用');
+  }
+  return await pi.desktop.invoke({ operation, args: args || [{}] });
+}
+
 /**
  * Runtime config schema advertised on `runtime.discover`.
  * The device page hides every runtime type whose `schema` is null,
@@ -513,10 +521,21 @@ class Connector {
   }
 
   async discoverSessions(params) {
-    const list = await desktopInvoke('session/collaboration/list');
+    // The desktop channel `session/list` reads the user's sessions from any
+    // context. `session/collaboration/list` only covers sessions this plugin
+    // can communicate with, so it stays as a fallback.
+    let list = null;
+    try {
+      list = await desktopCall('session/list', []);
+    } catch (e) {
+      log('session/list 失败: ' + (e?.message || e));
+    }
+    if (!Array.isArray(list) && !Array.isArray(list?.sessions) && !Array.isArray(list?.items)) {
+      list = await desktopInvoke('session/collaboration/list');
+    }
     const arr = Array.isArray(list)
       ? list
-      : (Array.isArray(list?.sessions) ? list.sessions : []);
+      : (Array.isArray(list?.sessions) ? list.sessions : (Array.isArray(list?.items) ? list.items : []));
     const limit = typeof params.limit === 'number' ? params.limit : 100;
     const sessions = arr.slice(0, limit).map((s) => {
       const id = String(s.sessionId || s.id || s.session_id || '');
@@ -526,8 +545,8 @@ class Connector {
         runtime: 'dsh',
         runtimeId: 'pi-desktop',
         title: String(s.title || s.name || id || 'Session'),
-        cwd: '',
-        orderingTime: s.updatedAt || s.createdAt || new Date().toISOString(),
+        cwd: String(s.projectPath || s.cwd || ''),
+        orderingTime: s.updatedAt || s.lastMessageAt || s.createdAt || new Date().toISOString(),
         metadata: {},
       };
     }).filter((s) => s.sessionId);
@@ -551,30 +570,59 @@ class Connector {
     }
   }
 
+  /**
+   * Deliver a prompt to a session. `session/collaboration/send` requires an
+   * active agent tool invocation, so remote messages go through
+   * `agent/prompt`. The host field is `content`; a channel rename is retried
+   * once with `text`.
+   */
+  async sendPrompt(sessionId, content) {
+    const attempts = [{ sessionId, content }, { sessionId, text: content }];
+    let lastError = null;
+    for (const args of attempts) {
+      try {
+        await desktopCall('agent/prompt', [args]);
+        return;
+      } catch (e) {
+        lastError = e;
+        const code = e?.code || e?.errorCode;
+        if (code !== 'INVALID_PARAMS' && code !== 'INVALID_ARGUMENT') throw e;
+      }
+    }
+    throw lastError || new Error('agent/prompt failed');
+  }
+
   async createSession(params) {
-    const r = await desktopInvoke('session/collaboration/spawn', [{
-      title: params.title || '远程移动会话',
-      task: params.task || params.content || '通过 Agents Anywhere 移动端初始化任务',
-      notifyOnCompletion: true,
-    }]);
-    const id = String(r?.sessionId || r?.id || '');
+    // `session/create` makes a session exactly like the desktop UI; the first
+    // task is delivered with `agent/prompt`, same as a normal message.
+    const input = {};
+    const title = firstString(params.title, params.name);
+    if (title) input.title = title;
+    const projectPath = firstString(params.projectPath, params.cwd, params.project);
+    if (projectPath) input.projectPath = projectPath;
+    const r = await desktopCall('session/create', [input]);
+    const session = (r && (r.session || r)) || {};
+    const id = String(session.id || session.sessionId || '');
+    if (!id) throw new Error('session/create did not return a session id');
+    const content = params.task || params.content || params.text || '';
+    if (content) await this.sendPrompt(id, content);
     log('远程创建会话: ' + id);
     return { sessionId: id, externalSessionId: id, runtime: 'dsh' };
   }
 
   async sendMessage(params) {
-    const id = params.externalSessionId || params.sessionId;
+    const id = firstString(params.externalSessionId, params.sessionId);
+    if (!id) throw new Error('sessionId required');
     const content = params.content || params.text || '';
-    await desktopInvoke('session/collaboration/send', [{
-      sessionId: id, content, kind: 'message', notifyOnCompletion: true,
-    }]);
+    await this.sendPrompt(id, content);
     log('远程发送消息到会话 ' + id);
     return { ok: true };
   }
 
   async interrupt(params) {
-    const id = params.externalSessionId || params.sessionId || params.session_id;
-    await desktopInvoke('session/collaboration/cancel', [{ sessionId: id }]);
+    const id = firstString(params.externalSessionId, params.sessionId, params.session_id);
+    if (!id) throw new Error('sessionId required');
+    await desktopCall('agent/abort', [{ sessionId: id }]);
     log('远程中止会话 ' + id);
     return { ok: true };
   }

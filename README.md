@@ -76,6 +76,8 @@ notification {"type":"notification","method":"connector.heartbeat","params":{}}
 
 模型目录（`runtime.modelCatalog`）按 Agent Server 2.2.0 官方线上格式输出：每个模型带 `displayName`、`reasoningItems`（来自宿主的 `thinkingLevels`）、按供应商分组的 `group`，以及与 `protocol_selection_id()` 一致的 `selectionId`。`runtime.discover` 的能力表声明 `modelCatalog: true`，连接建立后通过 `protocol.capabilitiesUpdated` 上报 `catalog.model` / `catalog.effort`，手机端才会显示并拉取模型列表。模型来自 `pi.models.list()` 的真实行结构（`key`/`label`/`alias`/`isDefault`/`thinkingLevels`/`providerName`）；仅缓存非空结果 60 秒，失败回退单个默认条目。
 
+远程会话操作走未门控的 desktop 通道：`session/create` 创建会话（与桌面 UI 相同），`agent/prompt` 投递首个任务和后续消息，`agent/abort` 中止回合，`session/list` 读取会话列表。宿主把 `session/collaboration/spawn` 和 `send` 限制为活跃 Agent 工具调用上下文，远程请求使用它们只会得到 PERMISSION_DENIED，因此不再使用。
+
 ## 主题适配 / Theme
 
 `views/panel.html` 使用宿主注入的 `--pi-bg`、`--pi-fg`、`--pi-card-bg`、`--pi-border`、`--pi-muted-fg`、`--pi-font-family` 变量跟随明暗主题，并监听 `appearance:changed` 与 `app.getAppearance` 设置 `data-base`。输入框、日志框、幽灵按钮与状态徽章用 `color-mix()` 从主题色派生，不保留固定深色值。
