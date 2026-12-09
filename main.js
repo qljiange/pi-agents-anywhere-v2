@@ -177,6 +177,71 @@ function brief(value) {
     return '[unserializable]';
   }
 }
+const os = require('os');
+const fs = require('fs');
+const path = require('path');
+
+function sessionsDir() {
+  return path.join(os.homedir(), '.pi-desktop', 'sessions');
+}
+
+/** Canonical JSON with sorted keys and compact separators, like Python's
+ *  json.dumps(sort_keys=True, separators=(",", ":")). */
+function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  const keys = Object.keys(value).sort();
+  return '{' + keys.map((key) => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
+}
+
+/** Port of the Agent Server's timeline_content_hash(). */
+function timelineContentHash(itemType, status, role, content) {
+  const encoded = canonicalJson({ type: itemType, status: status, role: role, content: content });
+  return 'sha256:' + crypto.createHash('sha256').update(encoded, 'utf8').digest('hex');
+}
+
+/** Project a PI-Desktop session jsonl into message records. */
+function readTranscript(externalId) {
+  const file = path.join(sessionsDir(), externalId + '.jsonl');
+  const raw = fs.readFileSync(file, 'utf8');
+  const messages = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch (e) {
+      continue;
+    }
+    if (!entry || entry.type !== 'message') continue;
+    const role = entry.role === 'user' ? 'user' : 'assistant';
+    const texts = [];
+    for (const block of Array.isArray(entry.blocks) ? entry.blocks : []) {
+      if (block && typeof block.text === 'string' && block.text.trim()) {
+        texts.push({ type: 'text', text: block.text });
+      }
+    }
+    if (!texts.length) continue;
+    messages.push({ id: String(entry.id || 'msg-' + messages.length), role: role, texts: texts });
+  }
+  return messages;
+}
+
+function messageItem(message, orderSeq) {
+  const content = { blocks: message.texts };
+  return {
+    id: message.id,
+    type: 'message',
+    status: 'done',
+    role: message.role,
+    content: content,
+    orderSeq: orderSeq,
+    revision: 1,
+    contentHash: timelineContentHash('message', 'done', message.role, content),
+    source: { runtime: 'dsh' },
+    metadata: {},
+  };
+}
 const DEFAULT_MODEL_ID = 'pi-desktop-default';
 
 function defaultModelItem() {
@@ -490,14 +555,17 @@ class Connector {
         return this.interrupt(params);
 
       case 'session.sync':
+        // Sync runs in the background: push the session snapshot to the
+        // server once the current turn finishes.
+        this.watchTurn(firstString(params.sessionId), firstString(params.externalSessionId), firstString(params.title));
         return {
-          accepted: true, background: false, items: 0, complete: true,
+          accepted: true, background: true, items: 0, complete: false,
           sessionId: params.sessionId || null,
           externalSessionId: params.externalSessionId || null,
         };
 
       case 'session.state':
-        return { state: null };
+        return this.sessionState(params);
 
       case 'runtime.capabilities':
         // The server polls this endpoint to decide which catalogs to fetch.
@@ -624,6 +692,119 @@ class Connector {
     return { sessions, nextCursor: null };
   }
 
+  async readAgentStatus(externalId) {
+    if (!externalId) return { running: false, turnId: null };
+    try {
+      const r = await desktopCall('agent/getStatus', [{ sessionId: externalId }]);
+      const s = (r && (r.status || r)) || {};
+      return {
+        running: Boolean(s.isRunning === true || s.running === true),
+        turnId: firstString(s.currentTurnId, s.turnId),
+      };
+    } catch (e) {
+      log('agent/getStatus 失败: ' + (e?.message || e));
+      return { running: false, turnId: null };
+    }
+  }
+
+  async sessionState(params) {
+    const externalId = firstString(params.externalSessionId);
+    const status = await this.readAgentStatus(externalId);
+    return {
+      state: {
+        sessionId: firstString(params.sessionId) || null,
+        runtime: 'dsh',
+        runtimeId: firstString(params.runtimeId) || 'pi-desktop',
+        externalSessionId: externalId || null,
+        status: status.running ? 'running' : 'idle',
+        selections: {},
+        metadata: {},
+      },
+    };
+  }
+
+  /** Push the session snapshot (meta, messages, state) to the Agent Server. */
+  async pushSnapshot(serverSessionId, externalId, title) {
+    if (!serverSessionId || !externalId) return;
+    const base = {
+      sessionId: serverSessionId,
+      runtime: 'dsh',
+      runtimeId: 'pi-desktop',
+      externalSessionId: externalId,
+    };
+    const notifications = [];
+    const meta = Object.assign({}, base, { lastActivityAt: new Date().toISOString(), metadata: {} });
+    if (title) meta.title = title;
+    notifications.push({ method: 'session.meta.upsert', params: meta });
+    let messages = [];
+    try {
+      messages = readTranscript(externalId);
+    } catch (e) {
+      log('读取会话记录失败: ' + (e?.message || e));
+    }
+    messages.forEach((message, index) => {
+      notifications.push({
+        method: 'timeline.itemUpsert',
+        params: Object.assign({}, base, { item: messageItem(message, index + 1) }),
+      });
+    });
+    const status = await this.readAgentStatus(externalId);
+    notifications.push({
+      method: 'session.state.updated',
+      params: Object.assign({}, base, {
+        status: status.running ? 'running' : 'idle',
+        selections: {},
+        metadata: {},
+      }),
+    });
+    if (!status.running && messages.length) {
+      notifications.push({
+        method: 'session.turnEnded',
+        params: Object.assign({}, base, { outcome: 'completed', metadata: {} }),
+      });
+    }
+    log('同步会话快照: ' + messages.length + ' 条消息');
+    await this.ingestNotifications(notifications);
+  }
+
+  /** Poll until the turn ends, then push the snapshot once. */
+  watchTurn(serverSessionId, externalId, title) {
+    if (!serverSessionId || !externalId) return;
+    let ticks = 0;
+    const tick = async () => {
+      ticks += 1;
+      try {
+        const status = await this.readAgentStatus(externalId);
+        if (!status.running) {
+          await this.pushSnapshot(serverSessionId, externalId, title);
+          return;
+        }
+      } catch (e) {
+        log('会话监视失败: ' + (e?.message || e));
+      }
+      if (ticks < 200) setTimeout(tick, 3000);
+    };
+    setTimeout(tick, 3000);
+  }
+
+  async ingestNotifications(notifications) {
+    if (!notifications.length || !this.accessToken) return;
+    try {
+      const res = await requestJson(baseUrl() + '/api/v2/connector/ingest', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ' + this.accessToken },
+        body: { notifications },
+        timeoutMs: 15000,
+      });
+      const rejected = res && res.data && res.data.rejected;
+      if (Array.isArray(rejected) && rejected.length) {
+        log('ingest 被拒: ' + brief(rejected[0]));
+      }
+    } catch (e) {
+      log('ingest 失败: ' + (e?.message || e));
+    }
+  }
+
   async ingestSessions(sessions) {
     if (!sessions.length || !this.accessToken) return;
     try {
@@ -720,6 +901,7 @@ class Connector {
     if (!id) throw new Error('session/create did not return a session id');
     const content = params.task || params.content || params.text || '';
     if (content) await this.sendPrompt(id, content);
+    this.watchTurn(firstString(params.sessionId) || id, id, title);
     log('远程创建会话: ' + id + ' (server: ' + (firstString(params.sessionId) || '-') + ')');
     // The server binds the mobile draft to its own sessionId; the connector's
     // session id travels as externalSessionId. Returning the local id as
@@ -737,6 +919,7 @@ class Connector {
     if (!id) throw new Error('sessionId required');
     const content = params.content || params.text || '';
     await this.sendPrompt(id, content);
+    this.watchTurn(firstString(params.sessionId), id, firstString(params.title));
     log('远程发送消息到会话 ' + id);
     return { ok: true };
   }
@@ -914,5 +1097,7 @@ module.exports = {
     protocolSelectionId,
     runtimeDescriptor,
     protocolCapabilitiesUpdated,
+    canonicalJson,
+    timelineContentHash,
   },
 };
