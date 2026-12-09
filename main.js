@@ -463,7 +463,10 @@ function permissionCatalogPayload() {
 }
 
 function sessionCapabilityEntries() {
-  return ['session.send_message', 'session.steer', 'session.interrupt'].map((id) => ({
+  // The web client checks catalog.model and catalog.permission at session
+  // scope before it allows sending; omitting them fails the send with
+  // "session capability is unavailable".
+  return ['catalog.model', 'catalog.effort', 'catalog.permission', 'session.send_message', 'session.steer', 'session.interrupt'].map((id) => ({
     capabilityId: id,
     version: '1',
     scope: 'session',
