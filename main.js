@@ -227,20 +227,78 @@ function readTranscript(externalId) {
   return messages;
 }
 
-function messageItem(message, orderSeq) {
-  const content = { blocks: message.texts };
-  return {
-    id: message.id,
-    type: 'message',
-    status: 'done',
-    role: message.role,
-    content: content,
-    orderSeq: orderSeq,
-    revision: 1,
-    contentHash: timelineContentHash('message', 'done', message.role, content),
-    source: { runtime: 'dsh' },
-    metadata: {},
+/** Official item id rule: dsh_<sha256hex(externalId \0 kind \0 key)>. */
+function itemDigest(externalId, kind, key) {
+  return 'dsh_' + crypto.createHash('sha256')
+    .update(externalId + '\u0000' + kind + '\u0000' + key, 'utf8').digest('hex');
+}
+
+/**
+ * Build the platform timeline for a transcript, mirroring the official DSH
+ * bridge projection: turn.start / message / turn.end items, message content
+ * {kind:'markdown', format:'markdown', text}, turnId references and a
+ * server-shaped source block.
+ */
+function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded) {
+  const turns = [];
+  let current = null;
+  for (const message of messages) {
+    if (message.role === 'user' || !current) {
+      current = { messages: [], hasAssistant: false };
+      turns.push(current);
+    }
+    current.messages.push(message);
+    if (message.role === 'assistant') current.hasAssistant = true;
+  }
+  const items = [];
+  let order = 0;
+  const makeItem = (kindKey, itemKey, type, status, role, content, turnId) => {
+    order += 1;
+    return {
+      id: itemDigest(externalId, kindKey, itemKey),
+      sessionId: serverSessionId,
+      type,
+      status,
+      role,
+      turnId,
+      orderSeq: order,
+      revision: order,
+      contentHash: timelineContentHash(type, status, role, content),
+      content,
+      source: {
+        runtime: 'dsh',
+        sessionId: externalId,
+        itemId: itemKey,
+        itemType: type,
+        seq: order,
+        lastSeq: order,
+      },
+    };
   };
+  turns.forEach((turn, turnIndex) => {
+    const turnKey = String(turnIndex);
+    const turnId = itemDigest(externalId, 'turn', turnKey);
+    items.push(makeItem('turn.start', turnKey, 'turn.start', 'done', 'system', {
+      kind: 'turn_start',
+      turn: turnIndex + 1,
+    }, turnId));
+    for (const message of turn.messages) {
+      const text = message.texts.map((block) => block.text).join('\n');
+      items.push(makeItem('message', message.id + ':0', 'message', 'done', message.role, {
+        kind: 'markdown',
+        format: 'markdown',
+        text,
+      }, turnId));
+    }
+    const isLast = turnIndex === turns.length - 1;
+    if (includeTurnEnded || (!isLast && turn.hasAssistant)) {
+      items.push(makeItem('turn.end', turnKey, 'turn.end', 'done', 'system', {
+        kind: 'turn_end',
+        reason: { kind: 'completed' },
+      }, turnId));
+    }
+  });
+  return items;
 }
 const DEFAULT_MODEL_ID = 'pi-desktop-default';
 
@@ -746,12 +804,13 @@ class Connector {
         messages = [];
       }
     }
-    messages.forEach((message, index) => {
+    const items = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true);
+    for (const item of items) {
       notifications.push({
         method: 'timeline.itemUpsert',
-        params: Object.assign({}, base, { item: messageItem(message, index + 1) }),
+        params: Object.assign({}, base, { item }),
       });
-    });
+    }
     const status = await this.readAgentStatus(externalId);
     notifications.push({
       method: 'session.state.updated',
