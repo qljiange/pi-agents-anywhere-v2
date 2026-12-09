@@ -12,6 +12,7 @@
  */
 
 const { requestJson, WsClient } = require('./ws-client.js');
+const crypto = require('crypto');
 
 const DEFAULT_CONFIG = {
   serverUrl: 'https://web.agents-anywhere.com',
@@ -70,48 +71,155 @@ function runtimeConfigSchema() {
   };
 }
 
-const DEFAULT_MODEL = {
-  id: 'pi-desktop-default',
-  title: 'PI-Desktop default model',
-  selectionId: 'default',
-  description: 'PI-Desktop decides the real model for each turn.',
-  enabled: true,
-  default: true,
-  metadata: {},
-};
-
-/**
- * Build the `runtime.modelCatalog` payload.
- * Host models come from `pi.desktop.invoke({ operation: 'models.list' })`
- * (permission: models.list). When the host returns nothing, keep one
- * explicit default entry so the picker is never empty.
- */
-function modelCatalog(models) {
-  const list = Array.isArray(models) && models.length ? models : [DEFAULT_MODEL];
-  return { runtime: 'dsh', revision: 1, models: list };
+/** Canonical identity JSON, identical to the Agent Server's canonical identity. */
+function canonicalIdentityJson(identity) {
+  const parts = Object.keys(identity).sort().map((key) => {
+    const value = identity[key] === undefined ? null : identity[key];
+    return JSON.stringify(key) + ':' + JSON.stringify(value);
+  });
+  return '{' + parts.join(',') + '}';
 }
 
+/**
+ * Protocol selection id, identical to the Agent Server's
+ * protocol_selection_id(): "sel_<type>_<base64url(sha256(raw))[:24]>"
+ * with raw = "1:<runtime>:<type>:<canonical identity JSON>".
+ */
+function protocolSelectionId(runtime, catalogType, identity) {
+  const raw = `1:${runtime}:${catalogType}:${canonicalIdentityJson(identity)}`;
+  const digest = crypto.createHash('sha256').update(raw, 'utf8').digest('base64');
+  const urlSafe = digest.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `sel_${catalogType}_${urlSafe.slice(0, 24)}`;
+}
+
+const REASONING_LABELS = {
+  off: 'Off',
+  minimal: 'Minimal',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
+  ultra: 'Ultra',
+};
+
+function reasoningLabel(level) {
+  const key = String(level).toLowerCase();
+  return REASONING_LABELS[key] || String(level);
+}
+
+function firstString(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+/**
+ * Normalize host model rows from `pi.models.list()` into catalog entries.
+ * Host rows look like:
+ *   { key: "provider/model", providerId, providerName, modelId, label,
+ *     alias, isDefault, supportsReasoning, thinkingLevels }
+ * Legacy shapes (id/name/displayName, wrapped in models/items) still work.
+ */
 function normalizeModels(raw) {
-  const arr = Array.isArray(raw) ? raw : (Array.isArray(raw?.models) ? raw.models : (Array.isArray(raw?.items) ? raw.items : []));
+  const arr = Array.isArray(raw)
+    ? raw
+    : (Array.isArray(raw?.models) ? raw.models : (Array.isArray(raw?.items) ? raw.items : []));
   const out = [];
+  const seen = new Set();
   for (const m of arr) {
     if (!m || typeof m !== 'object') continue;
-    const id = String(m.id || m.modelId || m.value || m.slug || '');
-    if (!id) continue;
-    const title = String(m.name || m.displayName || m.label || m.title || id);
+    const providerId = firstString(m.providerId, m.provider);
+    const modelId = firstString(m.modelId, m.id);
+    const id = firstString(m.key)
+      || (providerId && modelId ? `${providerId}/${modelId}` : '')
+      || modelId
+      || '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
     out.push({
       id,
-      title,
-      selectionId: String(m.selectionId || m.id || id),
-      description: m.description ? String(m.description) : null,
-      enabled: m.enabled !== false && m.disabled !== true,
-      default: m.default === true,
-      metadata: m.provider || m.providerId ? { provider: String(m.provider || m.providerId) } : {},
+      displayName: firstString(m.alias, m.label, m.displayName, m.name, m.title) || id,
+      providerId,
+      providerName: firstString(m.providerName) || providerId,
+      modelId: modelId || id,
+      alias: firstString(m.alias),
+      description: firstString(m.description),
+      default: m.default === true || m.isDefault === true,
+      supportsReasoning: m.supportsReasoning === true,
+      thinkingLevels: Array.isArray(m.thinkingLevels)
+        ? m.thinkingLevels.filter((level) => typeof level === 'string' && level.trim())
+        : [],
     });
     if (out.length >= 200) break;
   }
-  if (out.length && !out.some((m) => m.default)) out[0].default = true;
+  if (out.length && !out.some((model) => model.default)) out[0].default = true;
   return out;
+}
+
+const DEFAULT_MODEL_ID = 'pi-desktop-default';
+
+function defaultModelItem() {
+  return {
+    id: DEFAULT_MODEL_ID,
+    displayName: 'PI-Desktop default model',
+    selectionId: protocolSelectionId('dsh', 'model', { model_id: DEFAULT_MODEL_ID, reasoning_id: null }),
+    description: 'PI-Desktop decides the real model for each turn.',
+    default: true,
+    reasoningItems: [],
+    group: null,
+    metadata: { enabled: true },
+  };
+}
+
+/**
+ * Build the `runtime.modelCatalog` payload in the Agent Server 2.2.0 wire
+ * format: models carry displayName + reasoningItems + group + selectionId,
+ * matching the official dsh-bridge connector's model_catalog_payload.
+ */
+function modelCatalog(models) {
+  const source = Array.isArray(models) && models.length ? models : null;
+  if (!source) {
+    return { runtime: 'dsh', runtimeId: 'pi-desktop', revision: 1, models: [defaultModelItem()] };
+  }
+  let defaultAssigned = false;
+  const items = source.map((model) => {
+    const reasoningItems = (model.supportsReasoning && model.thinkingLevels.length)
+      ? model.thinkingLevels.map((level) => ({
+          id: level,
+          displayName: reasoningLabel(level),
+          selectionId: protocolSelectionId('dsh', 'model', { model_id: model.id, reasoning_id: level }),
+          description: null,
+          default: false,
+          metadata: {},
+        }))
+      : [];
+    const isDefault = model.default === true && !defaultAssigned;
+    if (isDefault) defaultAssigned = true;
+    return {
+      id: model.id,
+      displayName: model.displayName,
+      selectionId: reasoningItems.length
+        ? null
+        : protocolSelectionId('dsh', 'model', { model_id: model.id, reasoning_id: null }),
+      description: model.description,
+      default: isDefault,
+      reasoningItems,
+      group: model.providerId
+        ? { id: model.providerId, displayName: model.providerName || model.providerId, itemDisplayName: null }
+        : null,
+      metadata: {
+        enabled: true,
+        ...(model.providerId ? { provider: model.providerId } : {}),
+        ...(model.providerName ? { providerName: model.providerName } : {}),
+        ...(model.modelId ? { model: model.modelId, modelName: model.modelId } : {}),
+        ...(model.alias ? { alias: model.alias } : {}),
+      },
+    };
+  });
+  if (!items.some((item) => item.default)) items[0].default = true;
+  return { runtime: 'dsh', runtimeId: 'pi-desktop', revision: 1, models: items };
 }
 
 function runtimeDescriptor() {
@@ -125,12 +233,73 @@ function runtimeDescriptor() {
     recommendationRank: 1,
     implementationType: 'bridge',
     configSchema: runtimeConfigSchema(),
-    capabilities: { startTurn: true, steerTurn: true, interruptTurn: true },
+    capabilities: {
+      modelCatalog: true,
+      permissionCatalog: false,
+      sessionDiscovery: true,
+      sessionSnapshot: true,
+      sessionState: true,
+      sessionNotices: false,
+      createAndStartSession: true,
+      startTurn: true,
+      steerTurn: true,
+      interruptTurn: true,
+      commands: false,
+      interactions: false,
+      attachments: false,
+    },
     metadata: {},
     modelConnection: null,
     instancePolicy: 'single',
     maxInstances: 1,
   };
+}
+
+const RUNTIME_CAPABILITY_MAP = [
+  ['modelCatalog', 'catalog.model'],
+  ['modelCatalog', 'catalog.effort'],
+  ['permissionCatalog', 'catalog.permission'],
+  ['startTurn', 'session.send_message'],
+  ['steerTurn', 'session.steer'],
+  ['interruptTurn', 'session.interrupt'],
+  ['commands', 'session.commands'],
+  ['interactions', 'session.interaction.approval'],
+  ['attachments', 'runtime.attachment'],
+];
+
+/**
+ * Mirror the Agent Server's protocol_capabilities_from_runtime_types():
+ * derive the protocol capability set from the runtime descriptor so the
+ * server learns that this runtime exposes catalog.model and catalog.effort.
+ */
+function protocolCapabilitiesUpdated(revision) {
+  const descriptor = runtimeDescriptor();
+  const capabilities = [];
+  for (const [inventoryKey, protocolId] of RUNTIME_CAPABILITY_MAP) {
+    if (!(inventoryKey in descriptor.capabilities)) continue;
+    const supported = descriptor.capabilities[inventoryKey] === true;
+    capabilities.push({
+      capabilityId: protocolId,
+      version: '1',
+      scope: 'runtime',
+      runtime: descriptor.runtimeType,
+      supported,
+      available: supported && descriptor.available === true,
+      allowed: true,
+    });
+  }
+  if (descriptor.configSchema) {
+    capabilities.push({
+      capabilityId: 'runtime.config',
+      version: '1',
+      scope: 'runtime',
+      runtime: descriptor.runtimeType,
+      supported: true,
+      available: descriptor.available === true,
+      allowed: true,
+    });
+  }
+  return { revision, capabilities };
 }
 
 class Connector {
@@ -203,13 +372,7 @@ class Connector {
   }
 
   publishStatus() {
-    this.notify('protocol.capabilitiesUpdated', {
-      revision: ++this.revision,
-      capabilities: [
-        { capabilityId: 'session.send_message', scope: 'runtime', runtime: 'dsh', supported: true, available: true, allowed: true },
-        { capabilityId: 'session.interrupt', scope: 'runtime', runtime: 'dsh', supported: true, available: true, allowed: true },
-      ],
-    });
+    this.notify('protocol.capabilitiesUpdated', protocolCapabilitiesUpdated(++this.revision));
     this.notify('runtime.statusChanged', {
       runtime: 'dsh', runtimeId: 'pi-desktop', status: 'running',
     });
@@ -316,7 +479,11 @@ class Connector {
         return { runtime: 'dsh', runtimeId: params.runtimeId || 'pi-desktop', status: 'stopped' };
 
       case 'runtime.modelCatalog':
-        return { catalog: await this.modelCatalogCached() };
+        return {
+          catalog: await this.modelCatalogCached(),
+          runtime: 'dsh',
+          runtimeId: firstString(params.runtimeId) || 'pi-desktop',
+        };
 
       case 'runtime.permissionCatalog':
         return { catalog: { runtime: 'dsh', revision: 1, permissions: [] } };
@@ -414,19 +581,31 @@ class Connector {
 
   async modelCatalogCached() {
     const now = Date.now();
-    if (this.modelCache && now - this.modelCacheAt < 60000) return modelCatalog(this.modelCache);
+    if (this.modelCache && this.modelCache.length && now - this.modelCacheAt < 60000) {
+      return modelCatalog(this.modelCache);
+    }
     let raw = null;
+    let haveApi = false;
     try {
       if (typeof pi !== 'undefined' && pi.models && typeof pi.models.list === 'function') {
+        haveApi = true;
         raw = await pi.models.list();
       }
     } catch (e) {
       log('读取模型失败: ' + (e?.message || e));
     }
-    if (!raw) raw = await desktopInvoke('models.list', []);
+    if (!haveApi) {
+      // Last resort for hosts without pi.models; usually unavailable.
+      raw = await desktopInvoke('models.list', []);
+    }
     const models = normalizeModels(raw);
-    this.modelCache = models;
-    this.modelCacheAt = now;
+    if (models.length) {
+      this.modelCache = models;
+      this.modelCacheAt = now;
+      log(`模型目录已更新: ${models.length} 个模型`);
+    } else {
+      log('模型目录为空：宿主未返回可用模型，回退默认条目');
+    }
     return modelCatalog(models);
   }
 
@@ -553,4 +732,17 @@ async function onUnload() {
   } catch {}
 }
 
-module.exports = { onLoad, onUnload, onPanelInvoke };
+module.exports = {
+  onLoad,
+  onUnload,
+  onPanelInvoke,
+  // Exposed for offline tests only; the host uses the three hooks above.
+  __internals: {
+    Connector,
+    normalizeModels,
+    modelCatalog,
+    protocolSelectionId,
+    runtimeDescriptor,
+    protocolCapabilitiesUpdated,
+  },
+};

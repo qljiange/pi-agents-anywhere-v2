@@ -74,6 +74,8 @@ notification {"type":"notification","method":"connector.heartbeat","params":{}}
 
 `main.js` 导出 `onLoad` / `onUnload` / `onPanelInvoke`，面板通过 `window.pluginBridge.invoke` 通信。
 
+模型目录（`runtime.modelCatalog`）按 Agent Server 2.2.0 官方线上格式输出：每个模型带 `displayName`、`reasoningItems`（来自宿主的 `thinkingLevels`）、按供应商分组的 `group`，以及与 `protocol_selection_id()` 一致的 `selectionId`。`runtime.discover` 的能力表声明 `modelCatalog: true`，连接建立后通过 `protocol.capabilitiesUpdated` 上报 `catalog.model` / `catalog.effort`，手机端才会显示并拉取模型列表。模型来自 `pi.models.list()` 的真实行结构（`key`/`label`/`alias`/`isDefault`/`thinkingLevels`/`providerName`）；仅缓存非空结果 60 秒，失败回退单个默认条目。
+
 ## 主题适配 / Theme
 
 `views/panel.html` 使用宿主注入的 `--pi-bg`、`--pi-fg`、`--pi-card-bg`、`--pi-border`、`--pi-muted-fg`、`--pi-font-family` 变量跟随明暗主题，并监听 `appearance:changed` 与 `app.getAppearance` 设置 `data-base`。输入框、日志框、幽灵按钮与状态徽章用 `color-mix()` 从主题色派生，不保留固定深色值。

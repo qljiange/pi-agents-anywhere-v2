@@ -1,9 +1,42 @@
 {
-  "schemaVersion": 1,
-  "id": "local.agents-anywhere-v2",
-  "name": "Agents Anywhere 远程助手 (2.2 协议)",
-  "version": "2.0.4",
+  "activationEvents": [
+    "onStartup"
+  ],
+  "author": "Local",
+  "categories": [
+    "Remote"
+  ],
+  "changelog": "2.0.5: 修复手机端无法获取模型。runtime.discover 能力表增加 modelCatalog:true，并按官方协议映射上报 catalog.model/catalog.effort；runtime.modelCatalog 改用 Agent Server 2.2.0 官方线上格式（displayName/reasoningItems/group/selectionId，selectionId 与服务端 protocol_selection_id 算法一致）；模型解析读取宿主真实字段 key/label/alias/thinkingLevels/providerName；仅缓存非空结果并在面板日志输出模型数量。2.0.4: 模型列表改用插件 API pi.models.list()。宿主只把 models.list 暴露为该 API，pi.desktop.invoke 调用会失败。第一次成功后缓存 60 秒，失败仍回退一条默认模型。2.0.3: 新增 models.list 权限，尝试通过宿主读取模型。2.0.2: 修复 ProtocolCapabilitySet 缺少 revision 导致的校验错误（runtime.capabilities / session.capabilities）。runtime.modelCatalog 不再返回 null。新增 fs.readDir / fs.readText，支持在手机端浏览目录并选择项目路径。2.0.1: 修复设备页永远显示「还没有配置 Runtime」的问题。runtime.discover 上报非空 configSchema。2.0.0: 新增独立插件，替代长期不更新的原插件 pi.agents-anywhere 1.0.3。",
+  "contributes": {
+    "commands": [
+      {
+        "category": "Remote",
+        "id": "anywhere-v2.open",
+        "keywords": [
+          "anywhere",
+          "remote",
+          "远程"
+        ],
+        "title": "远程助手 v2：打开面板"
+      }
+    ],
+    "views": [
+      {
+        "entry": "views/panel.html",
+        "icon": "link",
+        "id": "anywhere-v2",
+        "order": 25,
+        "title": {
+          "en": "Remote Assistant",
+          "zh-CN": "远程助手"
+        }
+      }
+    ]
+  },
   "description": "使用 Agents Anywhere Agent Server 2.2.0 协议连接手机端，支持查看会话、创建会话、发送指令与中止任务。因原插件 pi.agents-anywhere 1.0.3 长期不更新、旧端点返回 403 且启动崩溃，本插件为新增的独立实现。",
+  "engines": {
+    "piDesktop": ">=0.2.0"
+  },
   "i18n": {
     "en": {
       "name": "Agents Anywhere Remote (v2)",
@@ -16,42 +49,14 @@
       "safetyNotes": "连接凭据仅保存在本机插件设置；网络通信仅指向用户配置的 Agents Anywhere 服务端（HTTPS/WSS）；远程指令复用本地会话权限，不绕过宿主边界。"
     }
   },
-  "author": "Local",
+  "id": "local.agents-anywhere-v2",
   "license": "MIT",
   "main": "main.js",
-  "ui": {
-    "panel": "views/panel.html",
-    "width": 560,
-    "height": 700,
-    "title": {
-      "en": "Agents Anywhere v2",
-      "zh-CN": "远程助手 v2"
-    }
-  },
-  "contributes": {
-    "commands": [
-      {
-        "id": "anywhere-v2.open",
-        "title": "远程助手 v2：打开面板",
-        "keywords": [
-          "anywhere",
-          "remote",
-          "远程"
-        ],
-        "category": "Remote"
-      }
-    ],
-    "views": [
-      {
-        "id": "anywhere-v2",
-        "title": {
-          "en": "Remote Assistant",
-          "zh-CN": "远程助手"
-        },
-        "icon": "link",
-        "entry": "views/panel.html",
-        "order": 25
-      }
+  "name": "Agents Anywhere 远程助手 (2.2 协议)",
+  "net": {
+    "domains": [
+      "web.agents-anywhere.com",
+      "api.agents-anywhere.com"
     ]
   },
   "permissions": [
@@ -60,21 +65,16 @@
     "desktop.control",
     "models.list"
   ],
-  "net": {
-    "domains": [
-      "web.agents-anywhere.com",
-      "api.agents-anywhere.com"
-    ]
-  },
-  "engines": {
-    "piDesktop": ">=0.2.0"
-  },
-  "categories": [
-    "Remote"
-  ],
-  "changelog": "2.0.4: 模型列表改用插件 API pi.models.list()。宿主只把 models.list 暴露为该 API，pi.desktop.invoke 调用会失败。第一次成功后缓存 60 秒，失败仍回退一条默认模型。2.0.3: 新增 models.list 权限，尝试通过宿主读取模型。2.0.2: 修复 ProtocolCapabilitySet 缺少 revision 导致的校验错误（runtime.capabilities / session.capabilities）。runtime.modelCatalog 不再返回 null。新增 fs.readDir / fs.readText，支持在手机端浏览目录并选择项目路径。2.0.1: 修复设备页永远显示「还没有配置 Runtime」的问题。runtime.discover 上报非空 configSchema。2.0.0: 新增独立插件，替代长期不更新的原插件 pi.agents-anywhere 1.0.3。",
   "safetyNotes": "连接凭据仅保存在本机插件设置；网络通信仅指向用户配置的 Agents Anywhere 服务端（HTTPS/WSS）；远程指令复用本地会话权限，不绕过宿主边界。",
-  "activationEvents": [
-    "onStartup"
-  ]
+  "schemaVersion": 1,
+  "ui": {
+    "height": 700,
+    "panel": "views/panel.html",
+    "title": {
+      "en": "Agents Anywhere v2",
+      "zh-CN": "远程助手 v2"
+    },
+    "width": 560
+  },
+  "version": "2.0.5"
 }
