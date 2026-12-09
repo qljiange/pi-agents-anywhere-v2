@@ -214,15 +214,35 @@ function readTranscript(externalId) {
       continue;
     }
     if (!entry || entry.type !== 'message') continue;
-    const role = entry.role === 'user' ? 'user' : 'assistant';
+    // Only assistant content is projected: user messages are stored
+    // server-side by the web client, system messages are internal.
+    if (entry.role !== 'assistant') continue;
+    const thinkings = [];
     const texts = [];
+    const tools = [];
+    let blockIndex = 0;
     for (const block of Array.isArray(entry.blocks) ? entry.blocks : []) {
-      if (block && typeof block.text === 'string' && block.text.trim()) {
-        texts.push({ type: 'text', text: block.text });
+      blockIndex += 1;
+      const type = block && block.type;
+      if (type === 'thinking' || type === 'reasoning') {
+        if (typeof block.text === 'string' && block.text.trim()) thinkings.push(block.text);
+      } else if (type === 'tool-call' || type === 'tool') {
+        tools.push({
+          key: String(block.callId || block.id || (String(entry.id || 'msg') + ':tool:' + blockIndex)),
+          name: String(block.name || block.toolName || 'tool'),
+          args: block.arguments !== undefined ? block.arguments : block.args,
+        });
+      } else if (type === 'text') {
+        if (typeof block.text === 'string' && block.text.trim()) texts.push(block.text);
       }
     }
-    if (!texts.length) continue;
-    messages.push({ id: String(entry.id || 'msg-' + messages.length), role: role, texts: texts });
+    if (!thinkings.length && !texts.length && !tools.length) continue;
+    messages.push({
+      id: String(entry.id || 'msg-' + messages.length),
+      thinkings: thinkings,
+      texts: texts,
+      tools: tools,
+    });
   }
   return messages;
 }
@@ -233,26 +253,43 @@ function itemDigest(externalId, kind, key) {
     .update(externalId + '\u0000' + kind + '\u0000' + key, 'utf8').digest('hex');
 }
 
+/** Official tool item content shape, mirroring the DSH bridge toolContent(). */
+function toolContentShape(tool) {
+  let args = tool.args;
+  if (typeof args === 'string') {
+    try {
+      args = JSON.parse(args);
+    } catch (e) {
+      args = {};
+    }
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) args = {};
+  const content = { kind: 'tool_call', title: tool.name, toolName: tool.name, input: args };
+  if (tool.name === 'bash' || tool.name === 'pwsh') {
+    content.kind = 'command';
+    if (typeof args.command === 'string') content.command = args.command;
+  } else if (tool.name === 'web_search') {
+    content.kind = 'web_search';
+    if (typeof args.query === 'string') content.query = args.query;
+  }
+  return content;
+}
+
 /**
  * Build the platform timeline for a transcript, mirroring the official DSH
- * bridge projection: turn.start / message / turn.end items, message content
- * {kind:'markdown', format:'markdown', text}, turnId references and a
- * server-shaped source block.
+ * bridge projection: reasoning items (type system, content kind reasoning),
+ * tool items and markdown message items. User and system messages are not
+ * projected: the web client already stores user messages server-side, and
+ * system messages are internal. Turn lifecycle markers never go through
+ * timeline.itemUpsert (unsupported_timeline_marker); turn end travels in the
+ * dedicated session.turnEnded notification.
  */
 function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded) {
-  const turns = [];
-  let current = null;
-  for (const message of messages) {
-    if (message.role === 'user' || !current) {
-      current = { messages: [], hasAssistant: false };
-      turns.push(current);
-    }
-    current.messages.push(message);
-    if (message.role === 'assistant') current.hasAssistant = true;
-  }
   const items = [];
   let order = 0;
-  const makeItem = (kindKey, itemKey, type, status, role, content, turnId) => {
+  let lastTurnId = null;
+  let turnId = null;
+  const makeItem = (kindKey, itemKey, type, status, role, content) => {
     order += 1;
     return {
       id: itemDigest(externalId, kindKey, itemKey),
@@ -275,23 +312,27 @@ function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEn
       },
     };
   };
-  turns.forEach((turn, turnIndex) => {
-    const turnId = itemDigest(externalId, 'turn', String(turnIndex));
-    // Turn lifecycle markers (turn.start / turn.end) must NOT go through
-    // timeline.itemUpsert; the server rejects them with
-    // unsupported_timeline_marker. The official bridge filters them out of the
-    // stream and signals turn end via the dedicated session.turnEnded
-    // notification. Message items keep their turnId reference.
-    for (const message of turn.messages) {
-      const text = message.texts.map((block) => block.text).join('\n');
-      items.push(makeItem('message', message.id + ':0', 'message', 'done', message.role, {
+  messages.forEach((message, messageIndex) => {
+    turnId = itemDigest(externalId, 'turn', String(messageIndex));
+    lastTurnId = turnId;
+    message.thinkings.forEach((text, i) => {
+      items.push(makeItem('reasoning', message.id + ':thinking:' + i, 'system', 'done', 'assistant', {
+        kind: 'reasoning',
+        text,
+      }));
+    });
+    message.tools.forEach((tool) => {
+      items.push(makeItem('tool', tool.key, 'tool', 'done', 'assistant', toolContentShape(tool)));
+    });
+    message.texts.forEach((text, i) => {
+      items.push(makeItem('message', message.id + ':text:' + i, 'message', 'done', 'assistant', {
         kind: 'markdown',
         format: 'markdown',
         text,
-      }, turnId));
-    }
+      }));
+    });
   });
-  return items;
+  return { items: items, lastTurnId: lastTurnId };
 }
 const DEFAULT_MODEL_ID = 'pi-desktop-default';
 
@@ -806,7 +847,8 @@ class Connector {
         messages = [];
       }
     }
-    const items = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true);
+    const built = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true);
+    const items = built.items;
     if (items.length) log('timeline 项样例: ' + brief(items[0]));
     for (const item of items) {
       notifications.push({
@@ -824,9 +866,11 @@ class Connector {
       }),
     });
     if (includeTurnEnded && !status.running && messages.length) {
+      const turnEndedParams = Object.assign({}, base, { outcome: 'completed', metadata: {} });
+      if (built.lastTurnId) turnEndedParams.turnId = built.lastTurnId;
       notifications.push({
         method: 'session.turnEnded',
-        params: Object.assign({}, base, { outcome: 'completed', metadata: {} }),
+        params: turnEndedParams,
       });
     }
     log('同步会话快照: ' + messages.length + ' 条消息');

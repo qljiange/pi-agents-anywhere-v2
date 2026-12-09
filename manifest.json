@@ -6,7 +6,7 @@
   "categories": [
     "Remote"
   ],
-  "changelog": "2.1.6: 移除 itemUpsert 中的回合标记项。2.1.5 的日志显示新拒绝码 unsupported_timeline_marker：turn.start/turn.end 必须走专用会话通知，不能走 timeline.itemUpsert。官方桥接同样把标记项过滤出流，回合结束用 session.turnEnded。现在 itemUpsert 只推消息项（保留 turnId 引用）。2.1.5: 强化 PI-Desktop 真实身份上报。2.1.4: 修复 ingest 400 invalid_runtime_identity。2.1.3: 记录 ingest 完整响应与时间线项样例。2.1.2: 时间线项改为官方格式。2.1.1: 修复监视器误判空闲。2.1.0: 新增会话快照回传。2.0.9: 修复创建会话绑定校验。2.0.8: 修复模型与权限模式不可见。2.0.7: 诊断与模型选择透传。2.0.6: 修复远程创建会话与发送消息。2.0.5: 修复模型列表。2.0.4 及更早：见历史。",
+  "changelog": "2.1.7: 时间线分类与去重。思考块改为独立 reasoning 项（type system、content kind reasoning），工具块改为 tool 项（官方 toolContent 结构），正文 text 块保持 markdown message 项。不再投影用户消息（网页端已服务端存储，避免重复气泡）和系统消息。session.turnEnded 补 turnId 引用。2.1.6: 移除 itemUpsert 中的回合标记项。2.1.5: 强化 PI-Desktop 真实身份上报。2.1.4: 修复 ingest 400 invalid_runtime_identity。2.1.3: 记录 ingest 完整响应与时间线项样例。2.1.2: 时间线项改为官方格式。2.1.1: 修复监视器误判空闲。2.1.0: 新增会话快照回传。2.0.9: 修复创建会话绑定校验。2.0.8: 修复模型与权限模式不可见。2.0.7: 诊断与模型选择透传。2.0.6: 修复远程创建会话与发送消息。2.0.5: 修复模型列表。2.0.4 及更早：见历史。",
   "contributes": {
     "commands": [
       {
@@ -76,5 +76,5 @@
     },
     "width": 560
   },
-  "version": "2.1.6"
+  "version": "2.1.7"
 }
