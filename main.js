@@ -537,6 +537,9 @@ class Connector {
     // Server-issued runtime instance id (rti_...), captured from request
     // params; ingest rejects any other non-type value.
     this.runtimeInstanceId = '';
+    this.idleHeartbeat = null;
+    this.heartbeatTarget = null;
+    this.heartbeatTicks = 0;
   }
 
   async start() {
@@ -882,16 +885,36 @@ class Connector {
       });
     }
     if (includeTurnEnded && !status.running) {
-      // Delayed idle re-push in case the web client missed the settle order.
-      setTimeout(() => {
-        this.ingestNotifications([{
-          method: 'session.state.updated',
-          params: Object.assign({}, base, { status: 'idle', selections: {}, metadata: {} }),
-        }]).catch(() => {});
-      }, 3000);
+      // Keep re-announcing idle while the session is idle: the web client may
+      // hold a stale "running" status that disables the composer.
+      this.heartbeatTarget = base;
+      this.heartbeatTicks = 0;
+      if (!this.idleHeartbeat) {
+        this.idleHeartbeat = setInterval(() => {
+          if (!this.heartbeatTarget) return;
+          this.heartbeatTicks += 1;
+          if (this.heartbeatTicks > 120) {
+            this.stopIdleHeartbeat();
+            return;
+          }
+          this.ingestNotifications([{
+            method: 'session.state.updated',
+            params: Object.assign({}, this.heartbeatTarget, { status: 'idle', selections: {}, metadata: {} }),
+          }]).catch(() => {});
+        }, 10000);
+        // Never let the heartbeat hold the process open by itself.
+        if (this.idleHeartbeat.unref) this.idleHeartbeat.unref();
+      }
     }
     log('同步会话快照: ' + messages.length + ' 条消息');
     await this.ingestNotifications(notifications);
+  }
+
+  stopIdleHeartbeat() {
+    if (this.idleHeartbeat) clearInterval(this.idleHeartbeat);
+    this.idleHeartbeat = null;
+    this.heartbeatTarget = null;
+    this.heartbeatTicks = 0;
   }
 
   /**
@@ -903,6 +926,7 @@ class Connector {
    */
   watchTurn(serverSessionId, externalId, title) {
     if (!serverSessionId || !externalId) return;
+    this.stopIdleHeartbeat();
     let ticks = 0;
     let started = false;
     let lastCount = -1;
@@ -1164,6 +1188,7 @@ class Connector {
   }
 
   stop() {
+    this.stopIdleHeartbeat();
     this.stopped = true;
     this.connected = false;
     clearInterval(this.heartbeat);
