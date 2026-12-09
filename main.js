@@ -662,6 +662,22 @@ class Connector {
     throw lastError || new Error('agent/prompt failed');
   }
 
+  /** Map a catalog selectionId back to provider/model/thinkingLevel. */
+  resolveModelSelection(selectionId) {
+    for (const model of this.modelCache || []) {
+      if (protocolSelectionId('dsh', 'model', { model_id: model.id, reasoning_id: null }) === selectionId) {
+        return { providerId: model.providerId, modelId: model.modelId };
+      }
+      if (model.supportsReasoning) {
+        for (const level of model.thinkingLevels) {
+          if (protocolSelectionId('dsh', 'model', { model_id: model.id, reasoning_id: level }) === selectionId) {
+            return { providerId: model.providerId, modelId: model.modelId, thinkingLevel: level };
+          }
+        }
+      }
+    }
+    return null;
+  }
   async createSession(params) {
     // `session/create` makes a session exactly like the desktop UI; the first
     // task is delivered with `agent/prompt`, same as a normal message.
@@ -670,8 +686,20 @@ class Connector {
     if (title) input.title = title;
     const projectPath = firstString(params.projectPath, params.cwd, params.project);
     if (projectPath) input.projectPath = projectPath;
-    // Best-effort model selection: the mobile picker may send the catalog key
-    // ("provider/model") or explicit provider/model/thinking fields.
+    // Model selection: the mobile picker sends the catalog selectionId inside
+    // `selections`, or a raw key. Resolve selectionId back to provider/model.
+    const selections = params.selections && typeof params.selections === 'object' ? params.selections : null;
+    const picked = selections ? firstString(selections.model, selections.modelKey, selections.modelId) : null;
+    if (picked && picked.startsWith('sel_')) {
+      const resolved = this.resolveModelSelection(picked);
+      if (resolved) {
+        if (resolved.providerId) input.providerId = resolved.providerId;
+        if (resolved.modelId) input.modelId = resolved.modelId;
+        if (resolved.thinkingLevel) input.thinkingLevel = resolved.thinkingLevel;
+      }
+    } else if (picked) {
+      input.modelId = picked;
+    }
     const modelKey = firstString(params.modelKey, params.model, params.modelId);
     if (modelKey && modelKey.includes('/')) {
       const slash = modelKey.indexOf('/');
@@ -692,8 +720,16 @@ class Connector {
     if (!id) throw new Error('session/create did not return a session id');
     const content = params.task || params.content || params.text || '';
     if (content) await this.sendPrompt(id, content);
-    log('远程创建会话: ' + id);
-    return { sessionId: id, externalSessionId: id, runtime: 'dsh' };
+    log('远程创建会话: ' + id + ' (server: ' + (firstString(params.sessionId) || '-') + ')');
+    // The server binds the mobile draft to its own sessionId; the connector's
+    // session id travels as externalSessionId. Returning the local id as
+    // sessionId fails the mobile "session binding" check.
+    return {
+      sessionId: firstString(params.sessionId) || id,
+      externalSessionId: id,
+      runtime: 'dsh',
+      runtimeId: firstString(params.runtimeId) || 'pi-desktop',
+    };
   }
 
   async sendMessage(params) {
