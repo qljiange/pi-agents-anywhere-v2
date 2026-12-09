@@ -367,7 +367,7 @@ function modelCatalog(models) {
 function runtimeDescriptor() {
   return {
     runtimeType: 'dsh',
-    displayName: 'PI Desktop',
+    displayName: 'PI-Desktop',
     description: 'PI-Desktop sessions bridged over the Agents Anywhere connector',
     available: true,
     reason: null,
@@ -390,7 +390,11 @@ function runtimeDescriptor() {
       interactions: false,
       attachments: false,
     },
-    metadata: {},
+    metadata: {
+      productName: 'PI-Desktop',
+      productId: 'pi-desktop',
+      connector: 'local.agents-anywhere-v2',
+    },
     modelConnection: null,
     instancePolicy: 'single',
     maxInstances: 1,
@@ -797,7 +801,7 @@ class Connector {
       externalSessionId: externalId,
     };
     const notifications = [];
-    const meta = Object.assign({}, base, { lastActivityAt: new Date().toISOString(), metadata: {} });
+    const meta = Object.assign({}, base, { lastActivityAt: new Date().toISOString(), metadata: { product: 'pi-desktop' } });
     if (title) meta.title = title;
     notifications.push({ method: 'session.meta.upsert', params: meta });
     let messages = Array.isArray(prefetched) ? prefetched : null;
