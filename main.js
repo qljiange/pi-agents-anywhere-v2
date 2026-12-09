@@ -276,25 +276,18 @@ function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEn
     };
   };
   turns.forEach((turn, turnIndex) => {
-    const turnKey = String(turnIndex);
-    const turnId = itemDigest(externalId, 'turn', turnKey);
-    items.push(makeItem('turn.start', turnKey, 'turn.start', 'done', 'system', {
-      kind: 'turn_start',
-      turn: turnIndex + 1,
-    }, turnId));
+    const turnId = itemDigest(externalId, 'turn', String(turnIndex));
+    // Turn lifecycle markers (turn.start / turn.end) must NOT go through
+    // timeline.itemUpsert; the server rejects them with
+    // unsupported_timeline_marker. The official bridge filters them out of the
+    // stream and signals turn end via the dedicated session.turnEnded
+    // notification. Message items keep their turnId reference.
     for (const message of turn.messages) {
       const text = message.texts.map((block) => block.text).join('\n');
       items.push(makeItem('message', message.id + ':0', 'message', 'done', message.role, {
         kind: 'markdown',
         format: 'markdown',
         text,
-      }, turnId));
-    }
-    const isLast = turnIndex === turns.length - 1;
-    if (includeTurnEnded || (!isLast && turn.hasAssistant)) {
-      items.push(makeItem('turn.end', turnKey, 'turn.end', 'done', 'system', {
-        kind: 'turn_end',
-        reason: { kind: 'completed' },
       }, turnId));
     }
   });
