@@ -805,6 +805,7 @@ class Connector {
       }
     }
     const items = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true);
+    if (items.length) log('timeline 项样例: ' + brief(items[0]));
     for (const item of items) {
       notifications.push({
         method: 'timeline.itemUpsert',
@@ -889,7 +890,9 @@ class Connector {
         body: { notifications },
         timeoutMs: 15000,
       });
-      const rejected = res && res.data && res.data.rejected;
+      const data = (res && res.data) || {};
+      log('ingest HTTP ' + (res && res.status) + ' 响应: ' + brief(data));
+      const rejected = data.rejected;
       if (Array.isArray(rejected) && rejected.length) {
         log('ingest 被拒: ' + brief(rejected[0]));
       }

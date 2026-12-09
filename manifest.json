@@ -6,7 +6,7 @@
   "categories": [
     "Remote"
   ],
-  "changelog": "2.1.2: 时间线项改为官方 DSH 桥接格式。网页端渲染不出回复：之前推的是裸 message 项，缺回合边界和官方内容结构。现在每个回合推 turn.start / message / turn.end；message 内容为 {kind:'markdown',format:'markdown',text}；带 turnId 引用与完整 source 块；item id 遵循官方 dsh_<sha256(externalId\\0kind\\0key)> 规则；contentHash 仍与服务端算法一致。2.1.1: 修复监视器在回合启动延迟期间误判空闲。2.1.0 的监视器把第一次轮询的 idle 当作回合结束，提问后 3 秒就发 turnEnded，网页端因此认为回合已结束：收不到回复、无法继续提问。现在先等待 running 采样（或 60 秒宽限），会话记录每次增长都推送快照，只有存在助手回复且记录静默两轮后才发 turnEnded。2.1.0: 新增会话快照回传。网页端提问后无回复且发送钮锁定：插件从不把回合状态和消息时间线回传服务端。现在 agent/prompt 发起后后台轮询 agent/getStatus，回合结束读取桌面会话 jsonl，向 /api/v2/connector/ingest 推送 session.meta.upsert、timeline.itemUpsert、session.state.updated、session.turnEnded；session.state 请求返回真实 running/idle；ingest 拒绝信息写入面板日志。2.0.9: 修复移动端创建会话的绑定校验。服务端 session.create 请求自带它的 sessionId 和 runtimeId；之前插件返回 PI-Desktop 本地 id 作为 sessionId，移动端判定「sessionId 与会话绑定不符」。现在返回值用服务端的 sessionId 作为 sessionId，PI-Desktop id 作为 externalSessionId，并回传 runtimeId。selections 里的模型 selectionId 会反解成 providerId/modelId/thinkingLevel 传给 session/create。2.0.8: 修复手机端看不到模型和权限模式。服务端轮询 runtime.capabilities 决定拉取哪些目录，之前返回空能力集，导致模型选择器隐藏、从不请求 modelCatalog。现在该接口返回完整映射能力集；session.capabilities 返回会话级能力；runtime.permissionCatalog 返回宿主三种权限模式（ask/accept-edits/auto）；descriptor 声明 permissionCatalog:true。2.0.7: 诊断与模型选择透传。面板日志与 plugin.log 记录每个 WS 请求的方法与参数键、请求失败原因、session.create 入参和 session/create 返回值。2.0.6: 修复远程创建会话与发送消息。改用 session/create + agent/prompt 与 agent/abort，会话列表改用 session/list。2.0.5: 修复手机端无法获取模型。能力表与模型目录改用官方线上格式。2.0.4: 模型列表改用 pi.models.list()。2.0.3: 新增 models.list 权限。2.0.2: 修复能力集校验，新增目录浏览。2.0.1: 修复设备页不显示 Runtime。2.0.0: 独立插件首发。",
+  "changelog": "2.1.3: 记录 ingest 完整响应与时间线项样例。网页端仍渲染不出回复而 ingest 无拒绝记录；现在面板日志输出每次 ingest 的 HTTP 状态与响应体、以及首个时间线项的完整结构，用于定位服务端存储或网页读取环节。2.1.2: 时间线项改为官方 DSH 桥接格式（turn.start/message/turn.end、markdown 内容、turnId、官方 id 规则）。2.1.1: 修复监视器在回合启动延迟期间误判空闲。2.1.0: 新增会话快照回传。2.0.9: 修复创建会话绑定校验。2.0.8: 修复模型与权限模式不可见。2.0.7: 诊断与模型选择透传。2.0.6: 修复远程创建会话与发送消息。2.0.5: 修复模型列表。2.0.4 及更早：见历史。",
   "contributes": {
     "commands": [
       {
@@ -76,5 +76,5 @@
     },
     "width": 560
   },
-  "version": "2.1.2"
+  "version": "2.1.3"
 }
