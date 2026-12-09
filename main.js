@@ -724,7 +724,8 @@ class Connector {
   }
 
   /** Push the session snapshot (meta, messages, state) to the Agent Server. */
-  async pushSnapshot(serverSessionId, externalId, title) {
+  /** Push a session snapshot (meta, messages, state) to the Agent Server. */
+  async pushSnapshot(serverSessionId, externalId, title, prefetched, includeTurnEnded) {
     if (!serverSessionId || !externalId) return;
     const base = {
       sessionId: serverSessionId,
@@ -736,11 +737,14 @@ class Connector {
     const meta = Object.assign({}, base, { lastActivityAt: new Date().toISOString(), metadata: {} });
     if (title) meta.title = title;
     notifications.push({ method: 'session.meta.upsert', params: meta });
-    let messages = [];
-    try {
-      messages = readTranscript(externalId);
-    } catch (e) {
-      log('读取会话记录失败: ' + (e?.message || e));
+    let messages = Array.isArray(prefetched) ? prefetched : null;
+    if (!messages) {
+      try {
+        messages = readTranscript(externalId);
+      } catch (e) {
+        log('读取会话记录失败: ' + (e?.message || e));
+        messages = [];
+      }
     }
     messages.forEach((message, index) => {
       notifications.push({
@@ -757,7 +761,7 @@ class Connector {
         metadata: {},
       }),
     });
-    if (!status.running && messages.length) {
+    if (includeTurnEnded && !status.running && messages.length) {
       notifications.push({
         method: 'session.turnEnded',
         params: Object.assign({}, base, { outcome: 'completed', metadata: {} }),
@@ -767,22 +771,52 @@ class Connector {
     await this.ingestNotifications(notifications);
   }
 
-  /** Poll until the turn ends, then push the snapshot once. */
+  /**
+   * Watch a turn from start to finish. The host starts the turn a beat after
+   * agent/prompt returns, so "idle" on the first tick is meaningless; wait for
+   * a running sample (or a grace window) before trusting idle. Push the
+   * snapshot whenever the transcript grows, and end with turnEnded only once
+   * an assistant reply exists and the transcript has gone quiet.
+   */
   watchTurn(serverSessionId, externalId, title) {
     if (!serverSessionId || !externalId) return;
     let ticks = 0;
+    let started = false;
+    let lastCount = -1;
+    let quietTicks = 0;
     const tick = async () => {
       ticks += 1;
       try {
         const status = await this.readAgentStatus(externalId);
-        if (!status.running) {
-          await this.pushSnapshot(serverSessionId, externalId, title);
+        if (status.running) started = true;
+        if (!started && ticks >= 20) started = true;
+        let messages = [];
+        try {
+          messages = readTranscript(externalId);
+        } catch (e) {
+          messages = [];
+        }
+        const assistantCount = messages.filter((m) => m.role === 'assistant').length;
+        if (messages.length !== lastCount) {
+          lastCount = messages.length;
+          quietTicks = 0;
+          await this.pushSnapshot(serverSessionId, externalId, title, messages, false);
+        } else {
+          quietTicks += 1;
+        }
+        const settled = started && !status.running && quietTicks >= 2;
+        if (settled && assistantCount > 0) {
+          await this.pushSnapshot(serverSessionId, externalId, title, messages, true);
+          return;
+        }
+        if (settled && assistantCount === 0 && ticks >= 40) {
+          await this.pushSnapshot(serverSessionId, externalId, title, messages, true);
           return;
         }
       } catch (e) {
         log('会话监视失败: ' + (e?.message || e));
       }
-      if (ticks < 200) setTimeout(tick, 3000);
+      if (ticks < 400) setTimeout(tick, 3000);
     };
     setTimeout(tick, 3000);
   }
