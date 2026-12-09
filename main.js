@@ -226,11 +226,13 @@ function readTranscript(externalId) {
       const type = block && block.type;
       if (type === 'thinking' || type === 'reasoning') {
         if (typeof block.text === 'string' && block.text.trim()) thinkings.push(block.text);
-      } else if (type === 'tool-call' || type === 'tool') {
+      } else if (type === 'tool_call' || type === 'tool-call' || type === 'tool') {
         tools.push({
           key: String(block.callId || block.id || (String(entry.id || 'msg') + ':tool:' + blockIndex)),
           name: String(block.name || block.toolName || 'tool'),
           args: block.arguments !== undefined ? block.arguments : block.args,
+          isError: block.isError === true,
+          status: String(block.status || ''),
         });
       } else if (type === 'text') {
         if (typeof block.text === 'string' && block.text.trim()) texts.push(block.text);
@@ -322,7 +324,10 @@ function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEn
       }));
     });
     message.tools.forEach((tool) => {
-      items.push(makeItem('tool', tool.key, 'tool', 'done', 'assistant', toolContentShape(tool)));
+      const content = toolContentShape(tool);
+      content.callId = tool.key;
+      if (tool.isError) content.isError = true;
+      items.push(makeItem('tool', tool.key, 'tool', tool.isError ? 'failed' : 'done', 'assistant', content));
     });
     message.texts.forEach((text, i) => {
       items.push(makeItem('message', message.id + ':text:' + i, 'message', 'done', 'assistant', {
@@ -872,6 +877,15 @@ class Connector {
         method: 'session.turnEnded',
         params: turnEndedParams,
       });
+    }
+    if (includeTurnEnded && !status.running) {
+      // Delayed idle re-push in case the web client missed the settle order.
+      setTimeout(() => {
+        this.ingestNotifications([{
+          method: 'session.state.updated',
+          params: Object.assign({}, base, { status: 'idle', selections: {}, metadata: {} }),
+        }]).catch(() => {});
+      }, 3000);
     }
     log('同步会话快照: ' + messages.length + ' 条消息');
     await this.ingestNotifications(notifications);
