@@ -254,7 +254,7 @@ function runtimeDescriptor() {
     configSchema: runtimeConfigSchema(),
     capabilities: {
       modelCatalog: true,
-      permissionCatalog: false,
+      permissionCatalog: true,
       sessionDiscovery: true,
       sessionSnapshot: true,
       sessionState: true,
@@ -274,6 +274,39 @@ function runtimeDescriptor() {
   };
 }
 
+const PERMISSION_MODES = [
+  { id: 'ask', displayName: '每次询问', description: '每个需要权限的操作都先询问。' },
+  { id: 'accept-edits', displayName: '自动接受编辑', description: '自动接受文件编辑，其余操作仍询问。' },
+  { id: 'auto', displayName: '自动执行', description: '自动执行大多数操作。' },
+];
+
+function permissionCatalogPayload() {
+  return {
+    runtime: 'dsh',
+    runtimeId: 'pi-desktop',
+    revision: 1,
+    permissions: PERMISSION_MODES.map((mode, index) => ({
+      id: mode.id,
+      displayName: mode.displayName,
+      selectionId: protocolSelectionId('dsh', 'permission', { permission_id: mode.id }),
+      description: mode.description,
+      default: index === 0,
+      metadata: {},
+    })),
+  };
+}
+
+function sessionCapabilityEntries() {
+  return ['session.send_message', 'session.steer', 'session.interrupt'].map((id) => ({
+    capabilityId: id,
+    version: '1',
+    scope: 'session',
+    runtime: 'dsh',
+    supported: true,
+    available: true,
+    allowed: true,
+  }));
+}
 const RUNTIME_CAPABILITY_MAP = [
   ['modelCatalog', 'catalog.model'],
   ['modelCatalog', 'catalog.effort'],
@@ -466,9 +499,31 @@ class Connector {
       case 'session.state':
         return { state: null };
 
-      case 'session.capabilities':
       case 'runtime.capabilities':
-        return { capabilitySet: { runtime: 'dsh', revision: 1, capabilities: [] } };
+        // The server polls this endpoint to decide which catalogs to fetch.
+        // An empty capability set makes the phone hide model and permission
+        // pickers, so report the mapped runtime capabilities here.
+        return {
+          capabilitySet: {
+            runtime: 'dsh',
+            runtimeId: firstString(params.runtimeId) || 'pi-desktop',
+            revision: 1,
+            capabilities: protocolCapabilitiesUpdated(1).capabilities,
+            metadata: {},
+          },
+        };
+
+      case 'session.capabilities':
+        return {
+          capabilitySet: {
+            runtime: 'dsh',
+            runtimeId: firstString(params.runtimeId) || 'pi-desktop',
+            sessionId: firstString(params.sessionId) || null,
+            revision: 1,
+            capabilities: sessionCapabilityEntries(),
+            metadata: {},
+          },
+        };
 
       case 'session.notices':
         return { notices: [] };
@@ -508,7 +563,7 @@ class Connector {
         };
 
       case 'runtime.permissionCatalog':
-        return { catalog: { runtime: 'dsh', revision: 1, permissions: [] } };
+        return { catalog: permissionCatalogPayload() };
 
       case 'fs.readDir':
         return this.readDir(params);
