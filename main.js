@@ -166,6 +166,17 @@ function normalizeModels(raw) {
   return out;
 }
 
+
+const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Short, safe JSON preview for the panel log. */
+function brief(value) {
+  try {
+    return JSON.stringify(value).slice(0, 300);
+  } catch (e) {
+    return '[unserializable]';
+  }
+}
 const DEFAULT_MODEL_ID = 'pi-desktop-default';
 
 function defaultModelItem() {
@@ -410,10 +421,13 @@ class Connector {
   async onMessage(msg) {
     if (!msg || msg.type !== 'request' || typeof msg.method !== 'string') return;
     const params = msg.params && typeof msg.params === 'object' ? msg.params : {};
+    const keys = Object.keys(params);
+    log('WS 请求: ' + msg.method + (keys.length ? ' (' + keys.join(', ') + ')' : ''));
     try {
       const result = await this.dispatch(msg.method, params);
       this.respond(msg.id, true, result);
     } catch (e) {
+      log('WS 请求失败: ' + msg.method + ' - ' + (e?.message || e));
       this.respond(msg.id, false, null, {
         code: 'runtime_invalid_request',
         message: e?.message || 'connector request failed',
@@ -516,6 +530,7 @@ class Connector {
         return {};
 
       default:
+        log('未实现的方法: ' + method);
         return { ok: false, code: 'METHOD_NOT_FOUND', message: `Method '${method}' is not implemented` };
     }
   }
@@ -600,7 +615,23 @@ class Connector {
     if (title) input.title = title;
     const projectPath = firstString(params.projectPath, params.cwd, params.project);
     if (projectPath) input.projectPath = projectPath;
+    // Best-effort model selection: the mobile picker may send the catalog key
+    // ("provider/model") or explicit provider/model/thinking fields.
+    const modelKey = firstString(params.modelKey, params.model, params.modelId);
+    if (modelKey && modelKey.includes('/')) {
+      const slash = modelKey.indexOf('/');
+      input.providerId = modelKey.slice(0, slash);
+      input.modelId = modelKey.slice(slash + 1);
+    } else if (modelKey) {
+      input.modelId = modelKey;
+    }
+    const providerId = firstString(params.providerId, params.provider);
+    if (providerId) input.providerId = providerId;
+    const thinking = firstString(params.thinkingLevel, params.reasoningLevel, params.effort);
+    if (thinking && THINKING_LEVELS.includes(thinking)) input.thinkingLevel = thinking;
+    log('session.create params: ' + brief(params));
     const r = await desktopCall('session/create', [input]);
+    log('session/create returned: ' + brief(r));
     const session = (r && (r.session || r)) || {};
     const id = String(session.id || session.sessionId || '');
     if (!id) throw new Error('session/create did not return a session id');
