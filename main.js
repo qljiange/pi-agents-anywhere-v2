@@ -286,22 +286,33 @@ function toolContentShape(tool) {
  * timeline.itemUpsert (unsupported_timeline_marker); turn end travels in the
  * dedicated session.turnEnded notification.
  */
-function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded) {
+function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded, orderStore) {
   const items = [];
   let order = 0;
   let lastTurnId = null;
   let turnId = null;
   const makeItem = (kindKey, itemKey, type, status, role, content) => {
-    order += 1;
+    const itemId = itemDigest(externalId, kindKey, itemKey);
+    let ord;
+    if (orderStore) {
+      if (orderStore.map[itemId] === undefined) {
+        orderStore.counter += 1;
+        orderStore.map[itemId] = orderStore.counter;
+      }
+      ord = orderStore.map[itemId];
+    } else {
+      order += 1;
+      ord = order;
+    }
     return {
-      id: itemDigest(externalId, kindKey, itemKey),
+      id: itemId,
       sessionId: serverSessionId,
       type,
       status,
       role,
       turnId,
-      orderSeq: order,
-      revision: order,
+      orderSeq: ord,
+      revision: ord,
       contentHash: timelineContentHash(type, status, role, content),
       content,
       source: {
@@ -309,8 +320,8 @@ function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEn
         sessionId: externalId,
         itemId: itemKey,
         itemType: type,
-        seq: order,
-        lastSeq: order,
+        seq: ord,
+        lastSeq: ord,
       },
     };
   };
@@ -544,6 +555,10 @@ class Connector {
     // Cached default selections (model + permission) for state pushes.
     this.selectionsCache = null;
     this.selectionsCacheAt = 0;
+    // Selections updated from the web composer, keyed by external session id.
+    this.selectionsBySession = {};
+    // Stable timeline orderSeq per item id, so re-pushes never reorder.
+    this.orderStore = { counter: 0, map: {} };
     // Server-issued runtime instance id (rti_...), captured from request
     // params; ingest rejects any other non-type value.
     this.runtimeInstanceId = '';
@@ -688,6 +703,9 @@ class Connector {
 
       case 'session.state':
         return this.sessionState(params);
+
+      case 'session.selections.update':
+        return this.updateSelections(params);
 
       case 'runtime.capabilities':
         // The server polls this endpoint to decide which catalogs to fetch.
@@ -882,7 +900,7 @@ class Connector {
   async sessionState(params) {
     const externalId = firstString(params.externalSessionId);
     const status = await this.readAgentStatus(externalId);
-    const defaults = await this.defaultSelections();
+    const defaults = await this.selectionsFor(externalId);
     return {
       state: {
         sessionId: firstString(params.sessionId) || null,
@@ -897,6 +915,48 @@ class Connector {
     };
   }
 
+  /** Selections for a session: user-updated values win over computed defaults. */
+  async selectionsFor(externalId) {
+    const stored = externalId ? this.selectionsBySession[externalId] : null;
+    if (stored) return stored;
+    return this.defaultSelections();
+  }
+
+  /**
+   * Handle `session.selections.update` from the web composer. Record the new
+   * model/permission selections so later state pushes and the idle heartbeat
+   * do not reset the user's choice back to the defaults.
+   */
+  async updateSelections(params) {
+    const externalId = firstString(params.externalSessionId, params.sessionId) || '';
+    const incoming = params.selections && typeof params.selections === 'object' ? params.selections : {};
+    const current = await this.selectionsFor(externalId);
+    const selections = Object.assign({}, current.selections, incoming);
+    const metadata = Object.assign({}, current.metadata, { pendingSelectionScopes: [] });
+    if (firstString(incoming.permission)) {
+      const mode = PERMISSION_MODES.find(
+        (m) => protocolSelectionId('dsh', 'permission', { permission_id: m.id }) === selections.permission,
+      );
+      metadata.permissionPreset = mode ? { id: mode.id, name: mode.displayName } : { id: 'custom', name: null };
+    }
+    if (firstString(incoming.model)) {
+      const resolved = this.resolveModelSelection(selections.model);
+      if (resolved) {
+        const model = (this.modelCache || []).find(
+          (m) => (m.providerId === resolved.providerId && m.modelId === resolved.modelId) || m.id === resolved.modelId,
+        );
+        metadata.modelSelection = {
+          model: model ? model.displayName : resolved.modelId,
+          provider: model ? (model.providerName || model.providerId) : resolved.providerId,
+          ...(resolved.thinkingLevel ? { reasoningEffort: reasoningLabel(resolved.thinkingLevel) } : {}),
+        };
+      }
+    }
+    const result = { selections, metadata };
+    if (externalId) this.selectionsBySession[externalId] = result;
+    log('选择已更新: ' + brief(selections));
+    return { ok: true };
+  }
   /** Push a session snapshot (meta, messages, state) to the Agent Server. */
   async pushSnapshot(serverSessionId, externalId, title, prefetched, includeTurnEnded) {
     if (!serverSessionId || !externalId) return;
@@ -919,7 +979,7 @@ class Connector {
         messages = [];
       }
     }
-    const built = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true);
+    const built = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true, this.orderStore);
     const items = built.items;
     if (items.length) log('timeline 项样例: ' + brief(items[0]));
     for (const item of items) {
@@ -929,7 +989,7 @@ class Connector {
       });
     }
     const status = await this.readAgentStatus(externalId);
-    const defaults = await this.defaultSelections();
+    const defaults = await this.selectionsFor(externalId);
     notifications.push({
       method: 'session.state.updated',
       params: Object.assign({}, base, {
@@ -959,14 +1019,17 @@ class Connector {
             this.stopIdleHeartbeat();
             return;
           }
-          this.ingestNotifications([{
-            method: 'session.state.updated',
-            params: Object.assign({}, this.heartbeatTarget, {
-              status: 'idle',
-              selections: (this.selectionsCache && this.selectionsCache.selections) || {},
-              metadata: (this.selectionsCache && this.selectionsCache.metadata) || {},
-            }),
-          }]).catch(() => {});
+          const target = this.heartbeatTarget;
+          this.selectionsFor(target.externalSessionId || '').then((sel) => {
+            this.ingestNotifications([{
+              method: 'session.state.updated',
+              params: Object.assign({}, target, {
+                status: 'idle',
+                selections: sel.selections || {},
+                metadata: sel.metadata || {},
+              }),
+            }]).catch(() => {});
+          }).catch(() => {});
         }, 10000);
         // Never let the heartbeat hold the process open by itself.
         if (this.idleHeartbeat.unref) this.idleHeartbeat.unref();
