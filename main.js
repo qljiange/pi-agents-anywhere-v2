@@ -204,6 +204,23 @@ function loadOrderStore() {
   return { counter: ORDER_BASELINE, map: {} };
 }
 
+function textHash(text) {
+  return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
+}
+
+/** Hashes of user messages the web client already stored server-side. */
+function webSentPath() {
+  return path.join(os.homedir(), '.pi-desktop', 'agents-anywhere-v2', 'web-sent.json');
+}
+
+function loadWebSent() {
+  try {
+    const data = JSON.parse(fs.readFileSync(webSentPath(), 'utf8'));
+    if (Array.isArray(data)) return data.filter((h) => typeof h === 'string').slice(-500);
+  } catch (e) {}
+  return [];
+}
+
 /** Canonical JSON with sorted keys and compact separators, like Python's
  *  json.dumps(sort_keys=True, separators=(",", ":")). */
 function canonicalJson(value) {
@@ -233,9 +250,9 @@ function readTranscript(externalId) {
       continue;
     }
     if (!entry || entry.type !== 'message') continue;
-    // Only assistant content is projected: user messages are stored
-    // server-side by the web client, system messages are internal.
-    if (entry.role !== 'assistant') continue;
+    // User entries are projected only when the web client did not store them
+    // (desktop-originated turns); system messages stay internal.
+    if (entry.role !== 'assistant' && entry.role !== 'user') continue;
     const thinkings = [];
     const texts = [];
     const tools = [];
@@ -260,6 +277,7 @@ function readTranscript(externalId) {
     if (!thinkings.length && !texts.length && !tools.length) continue;
     messages.push({
       id: String(entry.id || 'msg-' + messages.length),
+      role: entry.role === 'user' ? 'user' : 'assistant',
       thinkings: thinkings,
       texts: texts,
       tools: tools,
@@ -305,7 +323,7 @@ function toolContentShape(tool) {
  * timeline.itemUpsert (unsupported_timeline_marker); turn end travels in the
  * dedicated session.turnEnded notification.
  */
-function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded, orderStore) {
+function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded, orderStore, skipHashes) {
   const items = [];
   let order = 0;
   let lastTurnId = null;
@@ -347,6 +365,16 @@ function buildTimelineItems(serverSessionId, externalId, messages, includeTurnEn
   messages.forEach((message, messageIndex) => {
     turnId = itemDigest(externalId, 'turn', String(messageIndex));
     lastTurnId = turnId;
+    if (message.role === 'user') {
+      const text = message.texts.join('\n');
+      if (skipHashes && skipHashes.includes(textHash(text))) return;
+      items.push(makeItem('user', message.id + ':text', 'message', 'done', 'user', {
+        kind: 'markdown',
+        format: 'markdown',
+        text,
+      }));
+      return;
+    }
     message.thinkings.forEach((text, i) => {
       items.push(makeItem('reasoning', message.id + ':thinking:' + i, 'system', 'done', 'assistant', {
         kind: 'reasoning',
@@ -581,6 +609,8 @@ class Connector {
     // Bound server/external session pairs polled for desktop-side changes.
     this.boundSessions = {};
     this.watchPoll = null;
+    this.webSentHashes = loadWebSent();
+    this.seededSessions = new Set();
     this.activeWatch = new Set();
     // Server-issued runtime instance id (rti_...), captured from request
     // params; ingest rejects any other non-type value.
@@ -1002,7 +1032,13 @@ class Connector {
         messages = [];
       }
     }
-    const built = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true, this.orderStore);
+    if (!this.seededSessions.has(externalId)) {
+      this.seededSessions.add(externalId);
+      for (const m of messages) {
+        if (m.role === 'user') this.recordWebSent(m.texts.join('\n'));
+      }
+    }
+    const built = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true, this.orderStore, this.webSentHashes);
     this.saveOrderStore();
     const items = built.items;
     if (items.length) log('timeline 项样例: ' + brief(items[0]));
@@ -1160,6 +1196,19 @@ class Connector {
       const file = orderStorePath();
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, JSON.stringify(this.orderStore));
+    } catch (e) {}
+  }
+
+  /** Remember a user message the web client stored, so we never duplicate it. */
+  recordWebSent(text) {
+    const hash = textHash(text);
+    if (this.webSentHashes.includes(hash)) return;
+    this.webSentHashes.push(hash);
+    if (this.webSentHashes.length > 500) this.webSentHashes = this.webSentHashes.slice(-500);
+    try {
+      const file = webSentPath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(this.webSentHashes));
     } catch (e) {}
   }
 
@@ -1324,7 +1373,10 @@ class Connector {
     const id = String(session.id || session.sessionId || '');
     if (!id) throw new Error('session/create did not return a session id');
     const content = params.task || params.content || params.text || '';
-    if (content) await this.sendPrompt(id, content);
+    if (content) {
+      this.recordWebSent(content);
+      await this.sendPrompt(id, content);
+    }
     this.watchTurn(firstString(params.sessionId) || id, id, title);
     log('远程创建会话: ' + id + ' (server: ' + (firstString(params.sessionId) || '-') + ')');
     // The server binds the mobile draft to its own sessionId; the connector's
@@ -1342,6 +1394,7 @@ class Connector {
     const id = firstString(params.externalSessionId, params.sessionId);
     if (!id) throw new Error('sessionId required');
     const content = params.content || params.text || '';
+    this.recordWebSent(content);
     await this.sendPrompt(id, content);
     this.watchTurn(firstString(params.sessionId), id, firstString(params.title));
     log('远程发送消息到会话 ' + id);
