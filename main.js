@@ -462,19 +462,26 @@ function permissionCatalogPayload() {
   };
 }
 
-function sessionCapabilityEntries() {
+function sessionCapabilityEntries(runtimeId, sessionId) {
   // The web client checks catalog.model and catalog.permission at session
   // scope before it allows sending; omitting them fails the send with
-  // "session capability is unavailable".
-  return ['catalog.model', 'catalog.effort', 'catalog.permission', 'session.send_message', 'session.steer', 'session.interrupt'].map((id) => ({
-    capabilityId: id,
-    version: '1',
-    scope: 'session',
-    runtime: 'dsh',
-    supported: true,
-    available: true,
-    allowed: true,
-  }));
+  // "session capability is unavailable". Entries carry runtimeId and
+  // sessionId so the server binds them to this session instance.
+  return ['catalog.model', 'catalog.effort', 'catalog.permission', 'session.send_message', 'session.steer', 'session.interrupt'].map((id) => {
+    const entry = {
+      capabilityId: id,
+      version: '1',
+      scope: 'session',
+      runtime: 'dsh',
+      supported: true,
+      available: true,
+      allowed: true,
+      metadata: {},
+    };
+    if (runtimeId) entry.runtimeId = runtimeId;
+    if (sessionId) entry.sessionId = sessionId;
+    return entry;
+  });
 }
 const RUNTIME_CAPABILITY_MAP = [
   ['modelCatalog', 'catalog.model'],
@@ -534,6 +541,9 @@ class Connector {
     this.revision = 0;
     this.modelCache = null;
     this.modelCacheAt = 0;
+    // Cached default selections (model + permission) for state pushes.
+    this.selectionsCache = null;
+    this.selectionsCacheAt = 0;
     // Server-issued runtime instance id (rti_...), captured from request
     // params; ingest rejects any other non-type value.
     this.runtimeInstanceId = '';
@@ -693,17 +703,20 @@ class Connector {
           },
         };
 
-      case 'session.capabilities':
+      case 'session.capabilities': {
+        const rid = firstString(params.runtimeId) || this.runtimeInstanceId || 'pi-desktop';
+        const sid = firstString(params.sessionId) || null;
         return {
           capabilitySet: {
             runtime: 'dsh',
-            runtimeId: firstString(params.runtimeId) || 'pi-desktop',
-            sessionId: firstString(params.sessionId) || null,
+            runtimeId: rid,
+            sessionId: sid,
             revision: 1,
-            capabilities: sessionCapabilityEntries(),
+            capabilities: sessionCapabilityEntries(rid, sid),
             metadata: {},
           },
         };
+      }
 
       case 'session.notices':
         return { notices: [] };
@@ -819,23 +832,71 @@ class Connector {
     }
   }
 
+  /**
+   * Default model and permission selections for state pushes. The web
+   * composer reads state.selections.model/permission plus
+   * metadata.modelSelection/permissionPreset to render the pickers and
+   * enable sending; empty values leave the composer read-only.
+   */
+  async defaultSelections() {
+    if (this.selectionsCache && Date.now() - this.selectionsCacheAt < 60000) {
+      return this.selectionsCache;
+    }
+    const catalog = await this.modelCatalogCached();
+    const models = (catalog && catalog.models) || [];
+    const model = models.find((item) => item.default) || models[0] || null;
+    const permission = PERMISSION_MODES[0];
+    let modelSelectionId = null;
+    let reasoningEffort = null;
+    if (model) {
+      if (model.selectionId) {
+        modelSelectionId = model.selectionId;
+      } else if (Array.isArray(model.reasoningItems) && model.reasoningItems.length) {
+        const level = model.reasoningItems.find((item) => item.default) || model.reasoningItems[0];
+        modelSelectionId = level.selectionId;
+        reasoningEffort = level.displayName;
+      }
+    }
+    const result = {
+      selections: {
+        model: modelSelectionId,
+        permission: protocolSelectionId('dsh', 'permission', { permission_id: permission.id }),
+      },
+      metadata: {
+        modelSelection: model
+          ? {
+              model: model.displayName,
+              provider: (model.metadata && (model.metadata.providerName || model.metadata.provider)) || null,
+              ...(reasoningEffort ? { reasoningEffort } : {}),
+            }
+          : null,
+        permissionPreset: { id: permission.id, name: permission.displayName },
+        pendingSelectionScopes: [],
+      },
+    };
+    this.selectionsCache = result;
+    this.selectionsCacheAt = Date.now();
+    return result;
+  }
+
   async sessionState(params) {
     const externalId = firstString(params.externalSessionId);
     const status = await this.readAgentStatus(externalId);
+    const defaults = await this.defaultSelections();
     return {
       state: {
         sessionId: firstString(params.sessionId) || null,
         runtime: 'dsh',
-        runtimeId: firstString(params.runtimeId) || 'pi-desktop',
+        runtimeId: firstString(params.runtimeId) || this.runtimeInstanceId || 'pi-desktop',
         externalSessionId: externalId || null,
         status: status.running ? 'running' : 'idle',
-        selections: {},
-        metadata: {},
+        selections: defaults.selections,
+        statusReason: null,
+        metadata: defaults.metadata,
       },
     };
   }
 
-  /** Push the session snapshot (meta, messages, state) to the Agent Server. */
   /** Push a session snapshot (meta, messages, state) to the Agent Server. */
   async pushSnapshot(serverSessionId, externalId, title, prefetched, includeTurnEnded) {
     if (!serverSessionId || !externalId) return;
@@ -868,12 +929,13 @@ class Connector {
       });
     }
     const status = await this.readAgentStatus(externalId);
+    const defaults = await this.defaultSelections();
     notifications.push({
       method: 'session.state.updated',
       params: Object.assign({}, base, {
         status: status.running ? 'running' : 'idle',
-        selections: {},
-        metadata: {},
+        selections: defaults.selections,
+        metadata: defaults.metadata,
       }),
     });
     if (includeTurnEnded && !status.running && messages.length) {
@@ -899,7 +961,11 @@ class Connector {
           }
           this.ingestNotifications([{
             method: 'session.state.updated',
-            params: Object.assign({}, this.heartbeatTarget, { status: 'idle', selections: {}, metadata: {} }),
+            params: Object.assign({}, this.heartbeatTarget, {
+              status: 'idle',
+              selections: (this.selectionsCache && this.selectionsCache.selections) || {},
+              metadata: (this.selectionsCache && this.selectionsCache.metadata) || {},
+            }),
           }]).catch(() => {});
         }, 10000);
         // Never let the heartbeat hold the process open by itself.
