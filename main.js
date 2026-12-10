@@ -608,6 +608,8 @@ class Connector {
     this.orderStore = loadOrderStore();
     // Bound server/external session pairs polled for desktop-side changes.
     this.boundSessions = {};
+    // Selection values already applied to each desktop session.
+    this.desktopApplied = {};
     this.watchPoll = null;
     this.webSentHashes = loadWebSent();
     this.seededSessions = new Set();
@@ -1007,6 +1009,7 @@ class Connector {
     }
     const result = { selections, metadata };
     if (externalId) this.selectionsBySession[externalId] = result;
+    await this.syncDesktopSelections(externalId);
     log('选择已更新: ' + brief(selections));
     return { ok: true };
   }
@@ -1199,6 +1202,53 @@ class Connector {
     } catch (e) {}
   }
 
+  /**
+   * Mirror web selections onto the desktop session. Called with seed=true
+   * right after session/create (the create call already carries the fields),
+   * otherwise only when the recorded values differ from what was applied.
+   */
+  async syncDesktopSelections(externalId, seed) {
+    if (!externalId) return;
+    const rec = this.selectionsBySession[externalId];
+    if (!rec) return;
+    const mode = PERMISSION_MODES.find(
+      (m) => protocolSelectionId('dsh', 'permission', { permission_id: m.id }) === firstString(rec.selections.permission),
+    );
+    const permission = mode ? mode.id : null;
+    const resolved = firstString(rec.selections.model)
+      ? this.resolveModelSelection(firstString(rec.selections.model))
+      : null;
+    const modelKey = resolved && resolved.providerId ? resolved.providerId + '/' + resolved.modelId : null;
+    const prev = this.desktopApplied[externalId];
+    if (seed || (prev && prev.permission === permission && prev.modelKey === modelKey)) {
+      this.desktopApplied[externalId] = { permission, modelKey };
+      return;
+    }
+    const cfg = { mode: 'agent' };
+    if (permission) cfg.permissionMode = permission;
+    if (resolved) {
+      cfg.providerId = resolved.providerId;
+      cfg.modelId = resolved.modelId;
+      if (resolved.thinkingLevel) cfg.thinkingLevel = resolved.thinkingLevel;
+    }
+    try {
+      await desktopCall('session/configure', [externalId, cfg]);
+    } catch (e) {
+      if (!cfg.providerId) {
+        log('桌面会话选择同步失败: ' + (e?.message || e));
+        return;
+      }
+      try {
+        await desktopCall('session/configure', [externalId, { mode: 'agent', permissionMode: permission }]);
+      } catch (e2) {
+        log('桌面会话选择同步失败: ' + (e2?.message || e2));
+        return;
+      }
+    }
+    this.desktopApplied[externalId] = { permission, modelKey };
+    log('桌面会话选择已同步: ' + brief(cfg));
+  }
+
   /** Remember a user message the web client stored, so we never duplicate it. */
   recordWebSent(text) {
     const hash = textHash(text);
@@ -1366,6 +1416,10 @@ class Connector {
     if (providerId) input.providerId = providerId;
     const thinking = firstString(params.thinkingLevel, params.reasoningLevel, params.effort);
     if (thinking && THINKING_LEVELS.includes(thinking)) input.thinkingLevel = thinking;
+    const permMode = selections ? PERMISSION_MODES.find(
+      (m) => protocolSelectionId('dsh', 'permission', { permission_id: m.id }) === firstString(selections.permission),
+    ) : null;
+    if (permMode) input.permissionMode = permMode.id;
     log('session.create params: ' + brief(params));
     const r = await desktopCall('session/create', [input]);
     log('session/create returned: ' + brief(r));
@@ -1374,6 +1428,9 @@ class Connector {
     if (!id) throw new Error('session/create did not return a session id');
     if (params.selections) {
       await this.updateSelections({ externalSessionId: id, selections: params.selections });
+    }
+    if (params.selections) {
+      await this.syncDesktopSelections(id, true);
     }
     const content = params.task || params.content || params.text || '';
     if (content) {
