@@ -221,6 +221,31 @@ function loadWebSent() {
   return [];
 }
 
+function selectionsPath() {
+  return path.join(os.homedir(), '.pi-desktop', 'agents-anywhere-v2', 'selections.json');
+}
+
+/** Persisted web-side selections so reloads never fall back to defaults. */
+function loadSelections() {
+  try {
+    const data = JSON.parse(fs.readFileSync(selectionsPath(), 'utf8'));
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      const out = {};
+      for (const key of Object.keys(data)) {
+        const rec = data[key];
+        if (rec && rec.selections && typeof rec.selections === 'object') {
+          out[key] = {
+            selections: rec.selections,
+            metadata: rec.metadata && typeof rec.metadata === 'object' ? rec.metadata : {},
+          };
+        }
+      }
+      return out;
+    }
+  } catch (e) {}
+  return {};
+}
+
 /** Canonical JSON with sorted keys and compact separators, like Python's
  *  json.dumps(sort_keys=True, separators=(",", ":")). */
 function canonicalJson(value) {
@@ -603,7 +628,7 @@ class Connector {
     this.selectionsCache = null;
     this.selectionsCacheAt = 0;
     // Selections updated from the web composer, keyed by external session id.
-    this.selectionsBySession = {};
+    this.selectionsBySession = loadSelections();
     // Stable timeline orderSeq per item id, so re-pushes never reorder.
     this.orderStore = loadOrderStore();
     // Bound server/external session pairs polled for desktop-side changes.
@@ -1008,7 +1033,10 @@ class Connector {
       }
     }
     const result = { selections, metadata };
-    if (externalId) this.selectionsBySession[externalId] = result;
+    if (externalId) {
+      this.selectionsBySession[externalId] = result;
+      this.saveSelections();
+    }
     await this.syncDesktopSelections(externalId);
     log('选择已更新: ' + brief(selections));
     return { ok: true };
@@ -1249,6 +1277,43 @@ class Connector {
     log('桌面会话选择已同步: ' + brief(cfg));
   }
 
+  saveSelections() {
+    try {
+      const file = selectionsPath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(this.selectionsBySession));
+    } catch (e) {}
+  }
+
+  /**
+   * Adopt permission-mode changes made on the desktop side so the pushed web
+   * state never contradicts the desktop session config.
+   */
+  async adoptDesktopPermissions(externalId) {
+    try {
+      const got = await desktopCall('session/get', [externalId, { messageLimit: 1 }]);
+      const mode = got && got.session ? firstString(got.session.permissionMode) : null;
+      if (!mode) return;
+      const known = PERMISSION_MODES.find((m) => m.id === mode);
+      if (!known) return;
+      const rec = this.selectionsBySession[externalId];
+      if (!rec) return;
+      const want = protocolSelectionId('dsh', 'permission', { permission_id: known.id });
+      if (rec.selections.permission === want) return;
+      rec.selections = Object.assign({}, rec.selections, { permission: want });
+      rec.metadata = Object.assign({}, rec.metadata, {
+        permissionPreset: { id: known.id, name: known.displayName },
+        pendingSelectionScopes: [],
+      });
+      this.saveSelections();
+      const applied = this.desktopApplied[externalId];
+      if (applied) applied.permission = known.id;
+      log('已采纳桌面权限模式: ' + known.id);
+    } catch (e) {
+      log('桌面权限模式采纳失败: ' + (e?.message || e));
+    }
+  }
+
   /** Remember a user message the web client stored, so we never duplicate it. */
   recordWebSent(text) {
     const hash = textHash(text);
@@ -1279,6 +1344,7 @@ class Connector {
       } catch (e) {
         continue;
       }
+      await this.adoptDesktopPermissions(externalId, b);
       const status = await this.readAgentStatus(externalId);
       const last = messages[messages.length - 1];
       const sig = messages.length + ':' + (last ? String(last.id) : '');
