@@ -1262,7 +1262,7 @@ class Connector {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + this.accessToken },
         body: { notifications },
-        timeoutMs: 15000,
+        timeoutMs: 30000,
       });
       const data = (res && res.data) || {};
       log('ingest HTTP ' + (res && res.status) + ' 响应: ' + brief(data));
@@ -1287,7 +1287,7 @@ class Connector {
             params: Object.assign({}, s, { runtimeId: this.runtimeInstanceId || 'dsh' }),
           })),
         },
-        timeoutMs: 15000,
+        timeoutMs: 30000,
       });
     } catch (e) {
       log('会话同步失败: ' + (e?.message || e));

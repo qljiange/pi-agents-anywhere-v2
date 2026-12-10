@@ -6,37 +6,43 @@ const crypto = require('crypto');
 const { URL } = require('url');
 
 function requestJson(urlStr, options = {}) {
-  const { method = 'GET', headers = {}, body, timeoutMs = 15000 } = options;
+  const { method = 'GET', headers = {}, body, timeoutMs = 15000, retries = 1 } = options;
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
     const mod = u.protocol === 'https:' ? https : http;
     const payload = body === undefined ? null : (typeof body === 'string' ? body : JSON.stringify(body));
-    const opts = {
-      method,
-      hostname: u.hostname,
-      port: u.port || (u.protocol === 'https:' ? 443 : 80),
-      path: u.pathname + u.search,
-      headers: { ...headers },
-      timeout: timeoutMs,
-    };
-    if (payload !== null) {
-      opts.headers['Content-Type'] = 'application/json';
-      opts.headers['Content-Length'] = Buffer.byteLength(payload);
-    }
-    const req = mod.request(opts, (res) => {
-      const chunks = [];
-      res.on('data', (c) => chunks.push(c));
-      res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8');
-        let data = null;
-        try { data = text ? JSON.parse(text) : null; } catch { data = text; }
-        resolve({ status: res.statusCode, headers: res.headers, data, text });
+    const attempt = (left) => {
+      const opts = {
+        method,
+        hostname: u.hostname,
+        port: u.port || (u.protocol === 'https:' ? 443 : 80),
+        path: u.pathname + u.search,
+        headers: { ...headers },
+        timeout: timeoutMs,
+      };
+      if (payload !== null) {
+        opts.headers['Content-Type'] = 'application/json';
+        opts.headers['Content-Length'] = Buffer.byteLength(payload);
+      }
+      const req = mod.request(opts, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let data = null;
+          try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+          resolve({ status: res.statusCode, headers: res.headers, data, text });
+        });
       });
-    });
-    req.on('timeout', () => req.destroy(new Error('request timeout')));
-    req.on('error', reject);
-    if (payload !== null) req.write(payload);
-    req.end();
+      req.on('timeout', () => req.destroy(new Error('request timeout')));
+      req.on('error', (err) => {
+        if (left > 0) setTimeout(() => attempt(left - 1), 1000);
+        else reject(err);
+      });
+      if (payload !== null) req.write(payload);
+      req.end();
+    };
+    attempt(retries);
   });
 }
 
