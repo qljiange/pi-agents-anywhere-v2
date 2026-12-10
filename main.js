@@ -197,7 +197,8 @@ function loadOrderStore() {
   try {
     const data = JSON.parse(fs.readFileSync(orderStorePath(), 'utf8'));
     if (data && typeof data.counter === 'number' && data.map && typeof data.map === 'object') {
-      return { counter: Math.max(data.counter, ORDER_BASELINE), map: data.map };
+      if (data.counter >= ORDER_BASELINE) return { counter: data.counter, map: data.map };
+      return { counter: ORDER_BASELINE, map: {} };
     }
   } catch (e) {}
   return { counter: ORDER_BASELINE, map: {} };
