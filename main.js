@@ -185,6 +185,21 @@ function sessionsDir() {
   return path.join(os.homedir(), '.pi-desktop', 'sessions');
 }
 
+/** On-disk high-water mark for timeline orderSeq, stable across reloads. */
+function orderStorePath() {
+  return path.join(os.homedir(), '.pi-desktop', 'agents-anywhere-v2', 'order-store.json');
+}
+
+function loadOrderStore() {
+  try {
+    const data = JSON.parse(fs.readFileSync(orderStorePath(), 'utf8'));
+    if (data && typeof data.counter === 'number' && data.map && typeof data.map === 'object') {
+      return { counter: data.counter, map: data.map };
+    }
+  } catch (e) {}
+  return { counter: 0, map: {} };
+}
+
 /** Canonical JSON with sorted keys and compact separators, like Python's
  *  json.dumps(sort_keys=True, separators=(",", ":")). */
 function canonicalJson(value) {
@@ -558,7 +573,7 @@ class Connector {
     // Selections updated from the web composer, keyed by external session id.
     this.selectionsBySession = {};
     // Stable timeline orderSeq per item id, so re-pushes never reorder.
-    this.orderStore = { counter: 0, map: {} };
+    this.orderStore = loadOrderStore();
     // Bound server/external session pairs polled for desktop-side changes.
     this.boundSessions = {};
     this.watchPoll = null;
@@ -984,6 +999,7 @@ class Connector {
       }
     }
     const built = buildTimelineItems(serverSessionId, externalId, messages, includeTurnEnded === true, this.orderStore);
+    this.saveOrderStore();
     const items = built.items;
     if (items.length) log('timeline 项样例: ' + brief(items[0]));
     for (const item of items) {
@@ -1089,11 +1105,13 @@ class Connector {
         const settled = started && !status.running && quietTicks >= 2;
         if (settled && assistantCount > 0) {
           await this.pushSnapshot(serverSessionId, externalId, title, messages, true);
+          this.reserveOrderSlot();
           this.activeWatch.delete(externalId);
           return;
         }
         if (settled && assistantCount === 0 && ticks >= 40) {
           await this.pushSnapshot(serverSessionId, externalId, title, messages, true);
+          this.reserveOrderSlot();
           this.activeWatch.delete(externalId);
           return;
         }
@@ -1132,6 +1150,21 @@ class Connector {
     if (this.watchPoll.unref) this.watchPoll.unref();
   }
 
+  /** Persist the orderSeq high-water mark so reloads keep numbering. */
+  saveOrderStore() {
+    try {
+      const file = orderStorePath();
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(this.orderStore));
+    } catch (e) {}
+  }
+
+  /** Reserve the slot the next web user message will take (max + 1). */
+  reserveOrderSlot() {
+    this.orderStore.counter += 1;
+    this.saveOrderStore();
+  }
+
   async pollBoundSessions() {
     if (!this.connected) return;
     for (const externalId of Object.keys(this.boundSessions)) {
@@ -1163,6 +1196,7 @@ class Connector {
         if (b.quiet >= 2) {
           b.settledSig = b.sig;
           await this.pushSnapshot(b.serverSessionId, externalId, b.title, messages, true);
+          this.reserveOrderSlot();
         }
       }
     }
