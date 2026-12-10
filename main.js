@@ -655,18 +655,7 @@ class Connector {
     }
     try {
       log('正在认证: ' + baseUrl() + '/api/v2/connector/auth');
-      const auth = await requestJson(baseUrl() + '/api/v2/connector/auth', {
-        method: 'POST',
-        headers: { Authorization: `Connector ${config.connectorId}:${config.connectorToken}` },
-        timeoutMs: 15000,
-      });
-      if (auth.status === 401) {
-        throw new Error('凭据无效 (401)：请在手机端重新生成 Connector');
-      }
-      if (auth.status !== 200 || !auth.data || !auth.data.accessToken) {
-        throw new Error('认证失败 HTTP ' + auth.status);
-      }
-      this.accessToken = auth.data.accessToken;
+      await this.authenticate();
       log('认证成功，正在建立 WebSocket 隧道');
 
       this.ws = new WsClient({
@@ -694,6 +683,22 @@ class Connector {
       log('连接失败: ' + (e?.message || e));
       this.scheduleReconnect();
     }
+  }
+
+  async authenticate() {
+    const auth = await requestJson(baseUrl() + '/api/v2/connector/auth', {
+      method: 'POST',
+      headers: { Authorization: `Connector ${config.connectorId}:${config.connectorToken}` },
+      timeoutMs: 15000,
+    });
+    if (auth.status === 401) {
+      throw new Error('凭据无效 (401)：请在手机端重新生成 Connector');
+    }
+    if (auth.status !== 200 || !auth.data || !auth.data.accessToken) {
+      throw new Error('认证失败 HTTP ' + auth.status);
+    }
+    this.accessToken = auth.data.accessToken;
+    return this.accessToken;
   }
 
   startHeartbeat() {
@@ -1374,12 +1379,12 @@ class Connector {
   async ingestNotifications(notifications) {
     if (!notifications.length || !this.accessToken) return;
     try {
-      const res = await requestJson(baseUrl() + '/api/v2/connector/ingest', {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + this.accessToken },
-        body: { notifications },
-        timeoutMs: 30000,
-      });
+      let res = await this.postIngest({ notifications });
+      if (res.status === 401) {
+        log('ingest 401，访问令牌已过期，重新认证');
+        await this.authenticate();
+        res = await this.postIngest({ notifications });
+      }
       const data = (res && res.data) || {};
       log('ingest HTTP ' + (res && res.status) + ' 响应: ' + brief(data));
       const rejected = data.rejected;
@@ -1391,20 +1396,30 @@ class Connector {
     }
   }
 
+  postIngest(body) {
+    return requestJson(baseUrl() + '/api/v2/connector/ingest', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + this.accessToken },
+      body,
+      timeoutMs: 30000,
+    });
+  }
+
   async ingestSessions(sessions) {
     if (!sessions.length || !this.accessToken) return;
+    const body = {
+      notifications: sessions.map((s) => ({
+        method: 'session.meta.upsert',
+        params: Object.assign({}, s, { runtimeId: this.runtimeInstanceId || 'dsh' }),
+      })),
+    };
     try {
-      await requestJson(baseUrl() + '/api/v2/connector/ingest', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${this.accessToken}` },
-        body: {
-          notifications: sessions.map((s) => ({
-            method: 'session.meta.upsert',
-            params: Object.assign({}, s, { runtimeId: this.runtimeInstanceId || 'dsh' }),
-          })),
-        },
-        timeoutMs: 30000,
-      });
+      let res = await this.postIngest(body);
+      if (res.status === 401) {
+        log('会话同步 401，访问令牌已过期，重新认证');
+        await this.authenticate();
+        res = await this.postIngest(body);
+      }
     } catch (e) {
       log('会话同步失败: ' + (e?.message || e));
     }
