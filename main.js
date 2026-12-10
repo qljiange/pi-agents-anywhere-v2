@@ -559,6 +559,10 @@ class Connector {
     this.selectionsBySession = {};
     // Stable timeline orderSeq per item id, so re-pushes never reorder.
     this.orderStore = { counter: 0, map: {} };
+    // Bound server/external session pairs polled for desktop-side changes.
+    this.boundSessions = {};
+    this.watchPoll = null;
+    this.activeWatch = new Set();
     // Server-issued runtime instance id (rti_...), captured from request
     // params; ingest rejects any other non-type value.
     this.runtimeInstanceId = '';
@@ -1055,6 +1059,8 @@ class Connector {
    */
   watchTurn(serverSessionId, externalId, title) {
     if (!serverSessionId || !externalId) return;
+    this.registerBinding(serverSessionId, externalId, title);
+    this.activeWatch.add(externalId);
     this.stopIdleHeartbeat();
     let ticks = 0;
     let started = false;
@@ -1083,18 +1089,83 @@ class Connector {
         const settled = started && !status.running && quietTicks >= 2;
         if (settled && assistantCount > 0) {
           await this.pushSnapshot(serverSessionId, externalId, title, messages, true);
+          this.activeWatch.delete(externalId);
           return;
         }
         if (settled && assistantCount === 0 && ticks >= 40) {
           await this.pushSnapshot(serverSessionId, externalId, title, messages, true);
+          this.activeWatch.delete(externalId);
           return;
         }
       } catch (e) {
         log('会话监视失败: ' + (e?.message || e));
       }
       if (ticks < 400) setTimeout(tick, 3000);
+      else this.activeWatch.delete(externalId);
     };
     setTimeout(tick, 3000);
+  }
+
+  /** Remember a server/external session pair so desktop-side turns sync. */
+  registerBinding(serverSessionId, externalId, title) {
+    if (!serverSessionId || !externalId) return;
+    this.boundSessions[externalId] = {
+      serverSessionId,
+      title: title || null,
+      sig: null,
+      settledSig: null,
+      quiet: 0,
+    };
+    this.ensureTranscriptWatcher();
+  }
+
+  /**
+   * Poll bound sessions every 4s. The desktop client can continue a session
+   * without notifying the server, so growth is detected from the transcript
+   * file and pushed as a snapshot.
+   */
+  ensureTranscriptWatcher() {
+    if (this.watchPoll) return;
+    this.watchPoll = setInterval(() => {
+      this.pollBoundSessions().catch(() => {});
+    }, 4000);
+    if (this.watchPoll.unref) this.watchPoll.unref();
+  }
+
+  async pollBoundSessions() {
+    if (!this.connected) return;
+    for (const externalId of Object.keys(this.boundSessions)) {
+      if (this.activeWatch.has(externalId)) continue;
+      const b = this.boundSessions[externalId];
+      let messages = [];
+      try {
+        messages = readTranscript(externalId);
+      } catch (e) {
+        continue;
+      }
+      const status = await this.readAgentStatus(externalId);
+      const last = messages[messages.length - 1];
+      const sig = messages.length + ':' + (last ? String(last.id) : '');
+      if (sig !== b.sig) {
+        b.sig = sig;
+        b.quiet = 0;
+        b.settledSig = null;
+        await this.pushSnapshot(b.serverSessionId, externalId, b.title, messages, false);
+        continue;
+      }
+      if (status.running) {
+        b.quiet = 0;
+        continue;
+      }
+      const hasAssistant = messages.some((m) => m.role === 'assistant');
+      if (b.sig && hasAssistant && b.settledSig !== b.sig) {
+        b.quiet += 1;
+        if (b.quiet >= 2) {
+          b.settledSig = b.sig;
+          await this.pushSnapshot(b.serverSessionId, externalId, b.title, messages, true);
+        }
+      }
+    }
   }
 
   async ingestNotifications(notifications) {
@@ -1318,6 +1389,8 @@ class Connector {
 
   stop() {
     this.stopIdleHeartbeat();
+    if (this.watchPoll) clearInterval(this.watchPoll);
+    this.watchPoll = null;
     this.stopped = true;
     this.connected = false;
     clearInterval(this.heartbeat);
