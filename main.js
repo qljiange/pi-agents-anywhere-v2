@@ -190,14 +190,17 @@ function orderStorePath() {
   return path.join(os.homedir(), '.pi-desktop', 'agents-anywhere-v2', 'order-store.json');
 }
 
+/** Baseline that keeps assistant items above legacy low orderSeq values. */
+const ORDER_BASELINE = 100000;
+
 function loadOrderStore() {
   try {
     const data = JSON.parse(fs.readFileSync(orderStorePath(), 'utf8'));
     if (data && typeof data.counter === 'number' && data.map && typeof data.map === 'object') {
-      return { counter: data.counter, map: data.map };
+      return { counter: Math.max(data.counter, ORDER_BASELINE), map: data.map };
     }
   } catch (e) {}
-  return { counter: 0, map: {} };
+  return { counter: ORDER_BASELINE, map: {} };
 }
 
 /** Canonical JSON with sorted keys and compact separators, like Python's
