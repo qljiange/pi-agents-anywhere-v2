@@ -1372,6 +1372,9 @@ class Connector {
     const session = (r && (r.session || r)) || {};
     const id = String(session.id || session.sessionId || '');
     if (!id) throw new Error('session/create did not return a session id');
+    if (params.selections) {
+      await this.updateSelections({ externalSessionId: id, selections: params.selections });
+    }
     const content = params.task || params.content || params.text || '';
     if (content) {
       this.recordWebSent(content);
@@ -1395,6 +1398,9 @@ class Connector {
     if (!id) throw new Error('sessionId required');
     const content = params.content || params.text || '';
     this.recordWebSent(content);
+    if (params.selections) {
+      await this.updateSelections({ externalSessionId: id, selections: params.selections });
+    }
     await this.sendPrompt(id, content);
     this.watchTurn(firstString(params.sessionId), id, firstString(params.title));
     log('远程发送消息到会话 ' + id);
